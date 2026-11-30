@@ -795,6 +795,14 @@ def cmd_render(args: argparse.Namespace) -> int:
                 pipeline_argv.extend(["--pr30-copy", remote_copy])
             else:
                 pipeline_argv.extend(["--pr30-copy", args.pr30_copy])
+        elif args.template == "pr30" and "daily-tower" not in (args.target_url or "").lower():
+            print(
+                "[cli] WARNING: `--template pr30` invoked without `--pr30-copy` for "
+                f"'{args.target_url or args.app_title}'. Daily Tower default copy will be used; "
+                "pass `--pr30-copy ./pr30_copy.json` for site-specific text.",
+                file=sys.stderr,
+                flush=True,
+            )
 
         # Optional explicit OGP image (URL or local file)
         if args.ogp_image:

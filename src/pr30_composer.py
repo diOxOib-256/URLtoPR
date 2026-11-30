@@ -738,6 +738,13 @@ def compose_pr30_video(
     Returns:
         `(rendered_mp4_path, metadata_dict)`
     """
+    if config.pr30_copy is None and "daily-tower" not in config.target_url.lower():
+        logger.warning(
+            "PR30 copy (`--pr30-copy`) was not provided for '%s'; "
+            "Daily Tower reference defaults will be used. Pass `--pr30-copy copy.json` "
+            "to supply site-specific plates, badge, tagline, and chips.",
+            config.target_url,
+        )
     copy_cfg = config.pr30_copy or PR30CopyConfig()
     owns_work_dir = work_dir is None
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"autopr_pr30_{config.job_id}_")) if work_dir is None else Path(work_dir)

@@ -34,10 +34,11 @@ This repository lets AI coding agents edit a local Playwright scenario script an
      --out ./outputs/pr_video.mp4 \
      --save-props
    ```
-   - Pass `--local-record` (and optionally `--headed`) for WebGL/Canvas games or `http://localhost:...` apps so Playwright records smoothly on local hardware GPU and only VLM + MusicGen + Remotion run on Colab GPU.
+   - Pass `--template pr30` for the design-edited 30.0-second 1920x1080 PR video mode (cards with gold border/shadow, plates, badges, staggered 4-split combat showcase, 390x844 mobile bezel segment, and `og:image` end card; optionally customize copy via `--pr30-copy copy.json` and pass `--ogp-image` / `--mobile-video`).
+   - Pass `--local-record` (and optionally `--headed`) for WebGL/Canvas games or `http://localhost:...` apps so Playwright records smoothly on local hardware GPU and only BGM / VLM / composition run on Colab GPU.
    - Pass `--auth adc` if running in a headless/ADC environment.
    - Pass `--gpu T4` if L4 quota is unavailable on the account.
-   - Inspect `./outputs/pr_video_props.json` (generated when `--save-props` is set) to verify subtitle timing, Japanese copy, and `zoom_target` boxes.
+   - Inspect `./outputs/pr_video_props.json` (generated when `--save-props` is set) to verify subtitle timing, Japanese copy, and `zoom_target` boxes (or PR30 battle intervals and selected windows).
    - If you tweak `./pr_scenario.py`, simply re-run `python3 cli.py render ...` (add `--skip-setup` to skip the environment fingerprint check for even faster iterations).
 
 3. **Always stop the Colab session when all iterations are complete** (or pass `--stop` to the final `render` command) so idle GPUs do not burn compute units:

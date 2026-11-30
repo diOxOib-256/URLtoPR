@@ -19,10 +19,12 @@ Google Colab GPU（L4 / A100 / T4）上で完結する、外部有料 API ゼロ
 ├── cli.py                           # 公式 Google Colab CLI (`colab`) 連携ラッパー（標準ライブラリのみ）
 ├── colab_runner.ipynb               # Google Colab ブラウザ実行用ノートブック
 ├── src/
-│   ├── types.py                     # Pydantic データモデル
-│   ├── recorder.py                  # Playwright 録画 + ScenarioLogger + FFmpeg 変換
-│   ├── analyzer.py                  # 4-bit Qwen2.5-VL 字幕・演出生成
+│   ├── types.py                     # Pydantic データモデル（PR30CopyConfig 含む）
+│   ├── recorder.py                  # Playwright 録画（デスクトップ + 390x844 モバイル）+ ScenarioLogger
+│   ├── analyzer.py                  # 4-bit Qwen2.5-VL 字幕・演出生成（Remotion 経路）
 │   ├── bgm_generator.py             # MusicGen BGM 生成 + -18 LUFS 正規化
+│   ├── pr30_assets.py               # PR30 用 PIL 素材生成（背景・カード枠・プレート・ベゼル・OGP取得）
+│   ├── pr30_composer.py             # PR30 用 FFmpeg 30.0秒 5セグメント xfade 合成
 │   └── scenarios/
 │       └── sample_scenario.py       # 外部シナリオのサンプルテンプレート
 ├── scenarios_user/                  # ユーザー独自の外部シナリオ配置ディレクトリ
@@ -50,6 +52,25 @@ pip install google-colab-cli
 ※ ヘッドレス／エージェント環境で ADC 認証を使う場合は `--auth adc` を指定できます。
 
 ### 2. シナリオ修正のたびに 1 コマンドで動画生成＆自動ダウンロード
+
+#### デザイン編集 30 秒 PR モード（`--template pr30`）
+濃紺グリッド背景・角丸金枠カード・プレート／バッジ・戦闘シーン限定 4 分割・390×844 スマホベゼル・`og:image` エンドカード・MusicGen BGM（冒頭 0.5 秒フェードイン / 末尾 2 秒フェードアウト）を 30.0 秒ちょうど（1920×1080）で生成します。
+
+```bash
+python3 cli.py render \
+  --template pr30 \
+  --url https://daily-tower.kuma6box.com/ \
+  --title "Daily Tower" \
+  --genre game \
+  --scenario ./my_scenario.py \
+  --out ./outputs/daily_tower_pr30.mp4 \
+  --save-props
+```
+
+- 文言を別サイト向けに差し替える場合は `--pr30-copy ./pr30_copy.json`（JSON ファイルまたはインライン JSON）を指定できます。
+- 既存の録画バンドルやモバイル録画がある場合は `--from-recording ./outputs/v5_bundle --mobile-video ./mobile.webm` でも直接合成できます。
+
+#### 従来モード（`--template remotion` / デフォルト）
 ```bash
 python3 cli.py render \
   --url https://demo.playwright.dev/todomvc/ \
@@ -64,7 +85,7 @@ python3 cli.py render \
 - **初回**: L4 GPU セッション（`-s autopr`）を自動作成し、FFmpeg / Node.js v20 / Playwright / Remotion を冪等にセットアップします（T4 を使う場合は `--gpu T4`）。
 - **2 回目以降**: 既存の GPU セッションと HuggingFace モデルキャッシュを再利用するため、`my_scenario.py` を書き換えてすぐ再実行できます（`--skip-setup` を付けるとさらに高速）。
 - **GPU 優先録画（`--gpu-mode auto`）**: Colab GPU 環境では `10_nvidia.json`（GLVND EGL）を自動設定し、`angle-gl-egl → egl → angle-vulkan` の順で NVIDIA GPU 描画を試行＋`UNMASKED_RENDERER_WEBGL` を実測ログ出力し、非対応環境のみ SwiftShader へ安全フォールバックします。
-- **ハイブリッド録画（ゲーム・`localhost` 向け）**: `--local-record`（必要なら `--headed` も追加）を付けると、Playwright 録画だけ手元マシンのハードウェア描画で行い、録画バンドルを Colab GPU に送って VLM 字幕・BGM・Remotion 合成のみリモート実行します。
+- **ハイブリッド録画（ゲーム・`localhost` 向け）**: `--local-record`（必要なら `--headed` も追加）を付けると、Playwright 録画だけ手元マシンのハードウェア描画で行い、録画バンドルを Colab GPU に送って後段処理のみリモート実行します（`--template pr30` 時は 390×844 モバイル録画も自動同梱）。
 - **ハング防止**: リモート処理は Colab VM 上でデタッチ起動し、短いタイムアウト付きポーリングで増分ログを取得するため、長時間実行中に `colab exec` の WebSocket が固まる問題を防ぎます。
 - **字幕タイミング同期**: VLM は実測 `ActionLogEntry.timestamp_sec` に 1 対 1 で固定された `slot_id` ごとに文言のみを生成するため、映像と字幕の時刻ズレが発生しません。
 

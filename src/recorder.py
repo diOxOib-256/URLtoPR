@@ -37,6 +37,7 @@ VIEWPORT_BY_ASPECT_RATIO: dict[AspectRatioType, tuple[int, int]] = {
     "16:9": (1920, 1080),
     "9:16": (1080, 1920),
 }
+MOBILE_VIEWPORT: tuple[int, int] = (390, 844)
 
 CHROMIUM_BASE_ARGS: list[str] = [
     "--no-sandbox",
@@ -544,6 +545,10 @@ async def record_scenario(
     gpu_mode: GpuMode = "auto",
     software_rendering: Optional[bool] = None,
     headless: bool = True,
+    viewport_override: Optional[tuple[int, int]] = None,
+    video_filename: Optional[str] = None,
+    is_mobile: bool = False,
+    has_touch: bool = False,
 ) -> tuple[str, float, list[ActionLogEntry]]:
     """Run external Playwright scenario, record video, and transcode to MP4.
 
@@ -553,6 +558,10 @@ async def record_scenario(
         software_rendering: Optional legacy boolean override (`True` forces `"swiftshader"`,
             `False` requests `"hardware"` when `gpu_mode == "auto"`).
         headless: Run Chromium headless (set False with `--headed` on local desktop if needed).
+        viewport_override: Optional explicit `(width, height)` (e.g. `(390, 844)` for mobile).
+        video_filename: Optional explicit output MP4 filename inside `workspace_dir`.
+        is_mobile: Enable Playwright mobile viewport emulation when True.
+        has_touch: Enable touch events on the browser context when True.
 
     Returns:
         (raw_mp4_path, duration_sec, action_logs)
@@ -560,7 +569,11 @@ async def record_scenario(
     run_scenario_fn = load_scenario_function(config.scenario_script_path)
     effective_gpu_mode = _resolve_gpu_mode(gpu_mode, software_rendering)
 
-    width, height = VIEWPORT_BY_ASPECT_RATIO[config.aspect_ratio]
+    width, height = (
+        viewport_override
+        if viewport_override is not None
+        else VIEWPORT_BY_ASPECT_RATIO[config.aspect_ratio]
+    )
     if workspace_dir is None:
         workspace_dir = Path(tempfile.mkdtemp(prefix=f"autopr_{config.job_id}_"))
     else:
@@ -590,12 +603,18 @@ async def record_scenario(
                 gpu_mode=effective_gpu_mode,
                 headless=headless,
             )
-            context = await browser.new_context(
-                viewport={"width": width, "height": height},
-                record_video_dir=str(video_dir),
-                record_video_size={"width": width, "height": height},
-                locale="ja-JP",
-            )
+            context_kwargs: dict[str, Any] = {
+                "viewport": {"width": width, "height": height},
+                "record_video_dir": str(video_dir),
+                "record_video_size": {"width": width, "height": height},
+                "locale": "ja-JP",
+            }
+            if is_mobile:
+                context_kwargs["is_mobile"] = True
+            if has_touch:
+                context_kwargs["has_touch"] = True
+
+            context = await browser.new_context(**context_kwargs)
             page = await context.new_page()
             video = page.video
             recording_started_at = time.monotonic()
@@ -609,10 +628,11 @@ async def record_scenario(
 
             try:
                 logger_mod.info(
-                    "Navigating to %s (%dx%d, gpu_profile=%s, renderer='%s', headless=%s)",
+                    "Navigating to %s (%dx%d, mobile=%s, gpu_profile=%s, renderer='%s', headless=%s)",
                     config.target_url,
                     width,
                     height,
+                    is_mobile,
                     selected_profile,
                     detected_renderer,
                     headless,
@@ -668,7 +688,8 @@ async def record_scenario(
             ) from scenario_error
         raise RuntimeError(f"No .webm video file found in {video_dir}")
 
-    raw_mp4_path = workspace_dir / f"{config.job_id}_raw.mp4"
+    out_name = video_filename or f"{config.job_id}_raw.mp4"
+    raw_mp4_path = workspace_dir / out_name
     duration_sec = transcode_webm_to_mp4(
         webm_path=webm_path,
         mp4_path=raw_mp4_path,
@@ -704,10 +725,62 @@ def record_scenario_sync(
     gpu_mode: GpuMode = "auto",
     software_rendering: Optional[bool] = None,
     headless: bool = True,
+    viewport_override: Optional[tuple[int, int]] = None,
+    video_filename: Optional[str] = None,
+    is_mobile: bool = False,
+    has_touch: bool = False,
 ) -> tuple[str, float, list[ActionLogEntry]]:
     """Synchronous entrypoint safe to call from CLI scripts."""
     return asyncio.run(
         record_scenario(
+            config=config,
+            workspace_dir=workspace_dir,
+            timeout_sec=timeout_sec,
+            gpu_mode=gpu_mode,
+            software_rendering=software_rendering,
+            headless=headless,
+            viewport_override=viewport_override,
+            video_filename=video_filename,
+            is_mobile=is_mobile,
+            has_touch=has_touch,
+        )
+    )
+
+
+async def record_mobile_scenario(
+    config: JobConfig,
+    workspace_dir: Optional[Path] = None,
+    timeout_sec: float = SCENARIO_HARD_TIMEOUT_SEC,
+    gpu_mode: GpuMode = "auto",
+    software_rendering: Optional[bool] = None,
+    headless: bool = True,
+) -> tuple[str, float, list[ActionLogEntry]]:
+    """Record the same Playwright scenario at mobile viewport 390x844 for PR30 Segment 4."""
+    return await record_scenario(
+        config=config,
+        workspace_dir=workspace_dir,
+        timeout_sec=timeout_sec,
+        gpu_mode=gpu_mode,
+        software_rendering=software_rendering,
+        headless=headless,
+        viewport_override=MOBILE_VIEWPORT,
+        video_filename=f"{config.job_id}_mobile_raw.mp4",
+        is_mobile=True,
+        has_touch=True,
+    )
+
+
+def record_mobile_scenario_sync(
+    config: JobConfig,
+    workspace_dir: Optional[Path] = None,
+    timeout_sec: float = SCENARIO_HARD_TIMEOUT_SEC,
+    gpu_mode: GpuMode = "auto",
+    software_rendering: Optional[bool] = None,
+    headless: bool = True,
+) -> tuple[str, float, list[ActionLogEntry]]:
+    """Synchronous entrypoint for 390x844 mobile scenario recording."""
+    return asyncio.run(
+        record_mobile_scenario(
             config=config,
             workspace_dir=workspace_dir,
             timeout_sec=timeout_sec,

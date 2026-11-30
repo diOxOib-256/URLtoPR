@@ -1,15 +1,15 @@
-"""Main CLI orchestrator connecting Playwright recording, VLM analysis, MusicGen BGM, and Remotion rendering.
+"""Main CLI orchestrator connecting Playwright recording, VLM analysis, MusicGen BGM, and Remotion / PR30 rendering.
 
-Supports both full end-to-end execution and split hybrid execution:
-- Local recording (`--record-only --bundle-out ./bundle.tar.gz --no-software-rendering`)
-  for smooth hardware-accelerated gameplay or `localhost` sites.
-- Remote Colab GPU synthesis (`--from-recording ./bundle.tar.gz`) to run VLM + MusicGen +
-  Remotion on a pre-recorded bundle.
+Supports:
+- `--template remotion` (default): Classic Remotion dark-mode composition + VLM Japanese subtitles
+- `--template pr30`: 30.0-second 1920x1080 design-edited PR video (PIL cards/plates/badges/bezel/OGP + FFmpeg xfade + BGM)
+- Split hybrid execution (`--record-only` / `--from-recording`) including optional 390x844 mobile recording bundles.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import gc
 import json
 import logging
@@ -21,7 +21,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-from src.types import ActionLogEntry, JobConfig, RemotionRenderProps
+from src.types import ActionLogEntry, JobConfig, PR30CopyConfig, RemotionRenderProps
 
 logger = logging.getLogger("pipeline")
 
@@ -30,6 +30,17 @@ REMOTION_DIR = REPO_ROOT / "remotion"
 REMOTION_ASSETS_DIR = REMOTION_DIR / "public" / "assets"
 RECORDING_META_FILENAME = "recording_meta.json"
 RECORDING_VIDEO_FILENAME = "raw.mp4"
+RECORDING_MOBILE_VIDEO_FILENAME = "mobile_raw.mp4"
+
+
+@dataclasses.dataclass
+class RecordingBundleData:
+    raw_mp4_path: str
+    duration_sec: float
+    action_logs: list[ActionLogEntry]
+    mobile_mp4_path: Optional[str] = None
+    mobile_duration_sec: Optional[float] = None
+    mobile_action_logs: list[ActionLogEntry] = dataclasses.field(default_factory=list)
 
 
 def _configure_logging(verbose: bool = False) -> None:
@@ -57,8 +68,11 @@ def save_recording_bundle(
     raw_mp4_path: str,
     duration_sec: float,
     action_logs: list[ActionLogEntry],
+    mobile_mp4_path: Optional[str] = None,
+    mobile_duration_sec: Optional[float] = None,
+    mobile_action_logs: Optional[list[ActionLogEntry]] = None,
 ) -> Path:
-    """Save a portable recording bundle (directory or `.tar.gz`) with video, logs, and screenshots."""
+    """Save a portable recording bundle (directory or `.tar.gz`) with desktop + optional mobile videos."""
     bundle_target = Path(bundle_target).expanduser().resolve()
     is_archive = bundle_target.name.endswith(".tar.gz") or bundle_target.name.endswith(".tgz")
 
@@ -86,11 +100,25 @@ def save_recording_bundle(
             dumped["screenshot_path"] = rel_shot
             portable_logs.append(dumped)
 
-        meta_payload = {
+        meta_payload: dict[str, object] = {
             "duration_sec": round(float(duration_sec), 3),
             "video_file": RECORDING_VIDEO_FILENAME,
             "action_logs": portable_logs,
         }
+
+        if mobile_mp4_path and Path(mobile_mp4_path).is_file():
+            shutil.copy2(mobile_mp4_path, stage_dir / RECORDING_MOBILE_VIDEO_FILENAME)
+            meta_payload["mobile_video_file"] = RECORDING_MOBILE_VIDEO_FILENAME
+            if mobile_duration_sec is not None:
+                meta_payload["mobile_duration_sec"] = round(float(mobile_duration_sec), 3)
+            if mobile_action_logs:
+                portable_mob_logs: list[dict[str, object]] = []
+                for entry in mobile_action_logs:
+                    dumped = entry.model_dump()
+                    dumped["screenshot_path"] = None
+                    portable_mob_logs.append(dumped)
+                meta_payload["mobile_action_logs"] = portable_mob_logs
+
         (stage_dir / RECORDING_META_FILENAME).write_text(
             json.dumps(meta_payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -108,11 +136,11 @@ def save_recording_bundle(
             shutil.rmtree(stage_dir, ignore_errors=True)
 
 
-def load_recording_bundle(
+def load_recording_bundle_full(
     bundle_source: Path,
     extract_dir: Path,
-) -> tuple[str, float, list[ActionLogEntry]]:
-    """Load `(raw_mp4_path, duration_sec, action_logs)` from a bundle directory or `.tar.gz`."""
+) -> RecordingBundleData:
+    """Load desktop + optional mobile video, durations, and action logs from a bundle dir or `.tar.gz`."""
     source = Path(bundle_source).expanduser().resolve()
     if not source.exists():
         raise FileNotFoundError(f"Recording bundle not found: {source}")
@@ -148,7 +176,40 @@ def load_recording_bundle(
             entry_data["screenshot_path"] = str(resolved_shot) if resolved_shot.is_file() else None
         action_logs.append(ActionLogEntry.model_validate(entry_data))
 
-    return str(video_path), duration_sec, action_logs
+    mobile_mp4_path: Optional[str] = None
+    mobile_duration_sec: Optional[float] = None
+    mobile_rel = meta.get("mobile_video_file")
+    if mobile_rel:
+        cand = (bundle_dir / str(mobile_rel)).resolve()
+        if cand.is_file():
+            mobile_mp4_path = str(cand)
+    elif (bundle_dir / RECORDING_MOBILE_VIDEO_FILENAME).is_file():
+        mobile_mp4_path = str((bundle_dir / RECORDING_MOBILE_VIDEO_FILENAME).resolve())
+
+    if meta.get("mobile_duration_sec") is not None:
+        mobile_duration_sec = float(meta["mobile_duration_sec"])
+
+    mobile_action_logs = [
+        ActionLogEntry.model_validate(item) for item in meta.get("mobile_action_logs", [])
+    ]
+
+    return RecordingBundleData(
+        raw_mp4_path=str(video_path),
+        duration_sec=duration_sec,
+        action_logs=action_logs,
+        mobile_mp4_path=mobile_mp4_path,
+        mobile_duration_sec=mobile_duration_sec,
+        mobile_action_logs=mobile_action_logs,
+    )
+
+
+def load_recording_bundle(
+    bundle_source: Path,
+    extract_dir: Path,
+) -> tuple[str, float, list[ActionLogEntry]]:
+    """Backward-compatible wrapper returning `(raw_mp4_path, duration_sec, action_logs)`."""
+    data = load_recording_bundle_full(bundle_source=bundle_source, extract_dir=extract_dir)
+    return data.raw_mp4_path, data.duration_sec, data.action_logs
 
 
 def _render_with_remotion(
@@ -228,30 +289,50 @@ def run_record_only(
     gpu_mode: str = "auto",
     software_rendering: Optional[bool] = None,
     headless: bool = True,
+    include_mobile: bool = False,
 ) -> Path:
     """Run Stage 1 (Playwright recording) only and package a portable recording bundle."""
-    from src.recorder import record_scenario_sync
+    from src.recorder import record_mobile_scenario_sync, record_scenario_sync
 
     workspace_dir = Path(tempfile.mkdtemp(prefix=f"autopr_rec_{config.job_id}_"))
     try:
-        logger.info("=== Stage 1/1 (Record-Only): Playwright Browser Recording (%s) ===", config.target_url)
+        logger.info("=== Stage 1/1 (Record-Only): Playwright Desktop Recording (%s) ===", config.target_url)
         raw_mp4_path, duration_sec, action_logs = record_scenario_sync(
             config=config,
-            workspace_dir=workspace_dir,
+            workspace_dir=workspace_dir / "desktop",
             gpu_mode=gpu_mode,  # type: ignore[arg-type]
             software_rendering=software_rendering,
             headless=headless,
         )
+
+        mobile_mp4_path: Optional[str] = None
+        mobile_duration_sec: Optional[float] = None
+        mobile_action_logs: list[ActionLogEntry] = []
+
+        if include_mobile or config.template == "pr30":
+            logger.info("=== Stage 1b (Record-Only): Playwright Mobile Recording (390x844) ===")
+            mobile_mp4_path, mobile_duration_sec, mobile_action_logs = record_mobile_scenario_sync(
+                config=config,
+                workspace_dir=workspace_dir / "mobile",
+                gpu_mode=gpu_mode,  # type: ignore[arg-type]
+                software_rendering=software_rendering,
+                headless=headless,
+            )
+
         saved_bundle = save_recording_bundle(
             bundle_target=bundle_out,
             raw_mp4_path=raw_mp4_path,
             duration_sec=duration_sec,
             action_logs=action_logs,
+            mobile_mp4_path=mobile_mp4_path,
+            mobile_duration_sec=mobile_duration_sec,
+            mobile_action_logs=mobile_action_logs,
         )
         logger.info(
-            "Saved recording bundle: %s (duration=%.2fs, action_logs=%d)",
+            "Saved recording bundle: %s (desktop=%.2fs, mobile=%s, action_logs=%d)",
             saved_bundle,
             duration_sec,
+            f"{mobile_duration_sec:.2f}s" if mobile_duration_sec is not None else "none",
             len(action_logs),
         )
         return saved_bundle
@@ -269,8 +350,7 @@ def run_pipeline(
     software_rendering: Optional[bool] = None,
     headless: bool = True,
 ) -> Path:
-    """Execute the full Auto-PR Video Generator pipeline (or Stages 2–4 from a recording bundle)."""
-    from src.analyzer import analyze_and_generate_subtitles
+    """Execute the full Auto-PR Video Generator pipeline (`remotion` or `pr30` template)."""
     from src.bgm_generator import generate_bgm
 
     workspace_dir = Path(tempfile.mkdtemp(prefix=f"autopr_work_{config.job_id}_"))
@@ -278,35 +358,115 @@ def run_pipeline(
     staged_bgm_path: Optional[Path] = None
 
     try:
+        mobile_mp4_path: Optional[str] = (
+            str(Path(config.mobile_video_path).expanduser().resolve())
+            if config.mobile_video_path and Path(config.mobile_video_path).expanduser().is_file()
+            else None
+        )
+        mobile_duration_sec: Optional[float] = None
+        mobile_action_logs: list[ActionLogEntry] = []
+
         if from_recording is not None:
-            logger.info("=== Stage 1/4: Loading Pre-Recorded Bundle (%s) ===", from_recording)
-            raw_mp4_path, duration_sec, action_logs = load_recording_bundle(
+            logger.info("=== Stage 1: Loading Pre-Recorded Bundle (%s) ===", from_recording)
+            bundle = load_recording_bundle_full(
                 bundle_source=from_recording,
                 extract_dir=workspace_dir / "imported_recording",
             )
+            raw_mp4_path = bundle.raw_mp4_path
+            duration_sec = bundle.duration_sec
+            action_logs = bundle.action_logs
+            if mobile_mp4_path is None and bundle.mobile_mp4_path:
+                mobile_mp4_path = bundle.mobile_mp4_path
+                mobile_duration_sec = bundle.mobile_duration_sec
+                mobile_action_logs = bundle.mobile_action_logs
             logger.info(
-                "Loaded recording bundle: raw_mp4=%s, duration=%.2fs, action_logs=%d",
+                "Loaded recording bundle: raw_mp4=%s (%.2fs), mobile=%s, action_logs=%d",
                 raw_mp4_path,
                 duration_sec,
+                mobile_mp4_path or "none",
                 len(action_logs),
             )
         else:
-            from src.recorder import record_scenario_sync
+            from src.recorder import record_mobile_scenario_sync, record_scenario_sync
 
-            logger.info("=== Stage 1/4: Playwright Browser Recording (%s) ===", config.target_url)
+            logger.info("=== Stage 1: Playwright Desktop Recording (%s) ===", config.target_url)
             raw_mp4_path, duration_sec, action_logs = record_scenario_sync(
                 config=config,
-                workspace_dir=workspace_dir / "recording",
+                workspace_dir=workspace_dir / "recording_desktop",
                 gpu_mode=gpu_mode,  # type: ignore[arg-type]
                 software_rendering=software_rendering,
                 headless=headless,
             )
             logger.info(
-                "Stage 1 complete: raw_mp4=%s, duration=%.2fs, action_logs=%d",
+                "Stage 1 desktop complete: raw_mp4=%s, duration=%.2fs, action_logs=%d",
                 raw_mp4_path,
                 duration_sec,
                 len(action_logs),
             )
+
+            if config.template == "pr30" and mobile_mp4_path is None:
+                logger.info("=== Stage 1b: Playwright Mobile Recording (390x844) ===")
+                mobile_mp4_path, mobile_duration_sec, mobile_action_logs = record_mobile_scenario_sync(
+                    config=config,
+                    workspace_dir=workspace_dir / "recording_mobile",
+                    gpu_mode=gpu_mode,  # type: ignore[arg-type]
+                    software_rendering=software_rendering,
+                    headless=headless,
+                )
+                logger.info(
+                    "Stage 1b mobile complete: mobile_mp4=%s, duration=%.2fs, logs=%d",
+                    mobile_mp4_path,
+                    mobile_duration_sec,
+                    len(mobile_action_logs),
+                )
+
+        output_dir = Path(config.output_dir).expanduser().resolve()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        final_mp4_path = output_dir / f"{config.job_id}.mp4"
+
+        # ------------------------------------------------------------------
+        # Template branch A: PR30 (30.0s design-edited FFmpeg + PIL pipeline)
+        # ------------------------------------------------------------------
+        if config.template == "pr30":
+            from src.pr30_composer import PR30_TOTAL_DURATION, compose_pr30_video
+
+            logger.info("=== Stage 2/3 (PR30): Local BGM Synthesis (%s, %.1fs) ===", config.genre, PR30_TOTAL_DURATION)
+            bgm_wav_path = workspace_dir / f"{config.job_id}_bgm.wav"
+            generate_bgm(
+                genre=config.genre,
+                duration_sec=PR30_TOTAL_DURATION,
+                prompt_override=config.bgm_prompt_override,
+                output_wav_path=str(bgm_wav_path),
+                use_musicgen=use_musicgen,
+            )
+            _release_memory()
+            logger.info("Stage 2 complete: bgm_wav=%s", bgm_wav_path)
+
+            logger.info("=== Stage 3/3 (PR30): Design-Edited 30s Composition (PIL + FFmpeg) ===")
+            rendered_path, pr30_meta = compose_pr30_video(
+                config=config,
+                desktop_mp4_path=raw_mp4_path,
+                desktop_duration_sec=duration_sec,
+                action_logs=action_logs,
+                bgm_wav_path=str(bgm_wav_path),
+                output_mp4_path=final_mp4_path,
+                mobile_video_path=mobile_mp4_path,
+                mobile_duration_sec=mobile_duration_sec,
+                mobile_action_logs=mobile_action_logs,
+                work_dir=workspace_dir / "pr30_work",
+            )
+            metadata_path = output_dir / f"{config.job_id}_props.json"
+            metadata_path.write_text(
+                json.dumps(pr30_meta, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            logger.info("PR30 pipeline finished successfully! Output: %s", rendered_path)
+            return rendered_path
+
+        # ------------------------------------------------------------------
+        # Template branch B: Classic Remotion + VLM subtitles pipeline
+        # ------------------------------------------------------------------
+        from src.analyzer import analyze_and_generate_subtitles
 
         logger.info("=== Stage 2/4: VLM Caption & Direction Analysis ===")
         subtitles = analyze_and_generate_subtitles(
@@ -360,10 +520,6 @@ def run_pipeline(
             subtitles=subtitles,
         )
 
-        output_dir = Path(config.output_dir).expanduser().resolve()
-        output_dir.mkdir(parents=True, exist_ok=True)
-        final_mp4_path = output_dir / f"{config.job_id}.mp4"
-
         rendered_path = _render_with_remotion(
             props=props,
             output_mp4_path=final_mp4_path,
@@ -382,6 +538,24 @@ def run_pipeline(
             shutil.rmtree(workspace_dir, ignore_errors=True)
         else:
             logger.info("Preserving temporary workspace at %s", workspace_dir)
+
+
+def _load_pr30_copy_config(
+    raw_copy_arg: Optional[str],
+    ogp_image_override: Optional[str],
+) -> Optional[PR30CopyConfig]:
+    if not raw_copy_arg and not ogp_image_override:
+        return None
+    data: dict[str, object] = {}
+    if raw_copy_arg:
+        p = Path(raw_copy_arg).expanduser()
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+        else:
+            data = json.loads(raw_copy_arg)
+    if ogp_image_override:
+        data["ogp_image_url"] = ogp_image_override
+    return PR30CopyConfig.model_validate(data)
 
 
 def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -409,7 +583,32 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=str,
         choices=["16:9", "9:16"],
         default="16:9",
-        help="Output aspect ratio",
+        help="Output aspect ratio (Remotion template; PR30 always outputs 1920x1080)",
+    )
+    parser.add_argument(
+        "--template",
+        type=str,
+        choices=["remotion", "pr30"],
+        default="remotion",
+        help="Video template: 'remotion' (classic VLM subtitles) or 'pr30' (30s design-edited PIL+FFmpeg)",
+    )
+    parser.add_argument(
+        "--pr30-copy",
+        type=str,
+        default=None,
+        help="Path to JSON file (or inline JSON) overriding PR30 plate/badge/chip copy",
+    )
+    parser.add_argument(
+        "--ogp-image",
+        type=str,
+        default=None,
+        help="Optional explicit og:image URL or local image path for PR30 End Card",
+    )
+    parser.add_argument(
+        "--mobile-video",
+        type=str,
+        default=None,
+        help="Optional pre-recorded 390x844 mobile video (.mp4 or .webm) for PR30 Segment 4",
     )
     parser.add_argument(
         "--scenario",
@@ -439,6 +638,11 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Run Stage 1 (Playwright recording) only and output a portable recording bundle",
     )
     parser.add_argument(
+        "--include-mobile",
+        action="store_true",
+        help="With --record-only, also record a 390x844 mobile video into the bundle (auto-enabled for --template pr30)",
+    )
+    parser.add_argument(
         "--bundle-out",
         type=str,
         default=None,
@@ -448,7 +652,7 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--from-recording",
         type=str,
         default=None,
-        help="Skip Stage 1 and render Stages 2–4 from an existing recording bundle directory or .tar.gz",
+        help="Skip Stage 1 and render from an existing recording bundle directory or .tar.gz",
     )
     parser.add_argument(
         "--gpu-mode",
@@ -504,17 +708,22 @@ def _build_job_config(args: argparse.Namespace) -> JobConfig:
             f"Missing required arguments: {', '.join(missing)} (or pass --config job.json)"
         )
 
+    pr30_copy = _load_pr30_copy_config(args.pr30_copy, args.ogp_image)
+
     return JobConfig(
         job_id=args.job_id,
         target_url=args.target_url or "https://pre-recorded.local",
         app_title=args.app_title,
         genre=args.genre,
         aspect_ratio=args.aspect_ratio,
+        template=args.template,
         scenario_script_path=(
             "<pre-recorded>" if args.from_recording else args.scenario_script_path
         ),
         bgm_prompt_override=args.bgm_prompt_override or None,
         output_dir=args.output_dir,
+        pr30_copy=pr30_copy,
+        mobile_video_path=args.mobile_video or None,
     )
 
 
@@ -537,6 +746,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 gpu_mode=args.gpu_mode,
                 software_rendering=software_override,
                 headless=not args.headed,
+                include_mobile=args.include_mobile or config.template == "pr30",
             )
             print(f"\nRecording bundle saved to: {saved}")
             return 0

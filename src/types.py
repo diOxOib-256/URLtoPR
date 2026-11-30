@@ -1,4 +1,4 @@
-"""Pydantic data contracts shared across recorder, analyzer, BGM generator, and Remotion."""
+"""Pydantic data contracts shared across recorder, analyzer, BGM generator, Remotion, and PR30."""
 
 from typing import Literal, Optional
 
@@ -6,7 +6,51 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 GenreType = Literal["game", "tool", "diagnostic"]
 AspectRatioType = Literal["16:9", "9:16"]
+TemplateType = Literal["remotion", "pr30"]
 ActionType = Literal["navigate", "click", "input", "scroll", "wait", "highlight"]
+
+
+class PR30CopyConfig(BaseModel):
+    """Customizable Japanese copy & OGP settings for the PR30 (30-second design-edited) template.
+
+    Defaults match the Daily Tower reference specification and can be overridden per site
+    via CLI flags or a JSON file (`--pr30-copy`).
+    """
+
+    # Segment 1: Hook (6.0s)
+    s1_label: str = Field(default="ブラウザゲーム")
+    s1_title: str = Field(default="毎日、新しい階が増える塔")
+    s1_badge: str = Field(default="基本プレイ無料")
+
+    # Segment 2: Controls (6.0s)
+    s2_label: str = Field(default="シンプル操作")
+    s2_title: str = Field(default="操作はコマンドを選ぶだけ")
+    s2_sub: str = Field(default="スキル・弱点・状態異常を使い分ける")
+
+    # Segment 3: 4-Split Showcase (6.8s)
+    s3_label: str = Field(default="毎日更新")
+    s3_title: str = Field(default="新しい階が、増えていく")
+
+    # Segment 4: Mobile Showcase (6.8s)
+    s4_label: str = Field(default="スマホ対応")
+    s4_title: str = Field(default="スマホでも、そのまま遊べる")
+    s4_sub: str = Field(default="縦画面レイアウト最適化")
+
+    # Segment 5: End Card (6.0s)
+    s5_tagline: str = Field(default="毎日登る、終わりなき塔")
+    s5_url_chip: Optional[str] = Field(
+        default=None,
+        description="Display domain in URL chip; auto-extracted from target_url if omitted",
+    )
+    s5_chips: list[str] = Field(
+        default_factory=lambda: ["毎日 +1階", "ブラウザで即プレイ"],
+        min_length=1,
+        max_length=3,
+    )
+    ogp_image_url: Optional[str] = Field(
+        default=None,
+        description="Optional explicit og:image URL or local image path; auto-scraped from target_url if omitted",
+    )
 
 
 class JobConfig(BaseModel):
@@ -17,6 +61,10 @@ class JobConfig(BaseModel):
     app_title: str = Field(..., min_length=1, description="Display title of the product")
     genre: GenreType = Field(..., description="Determines visual template and BGM prompt")
     aspect_ratio: AspectRatioType = Field(default="16:9")
+    template: TemplateType = Field(
+        default="remotion",
+        description="Rendering template: 'remotion' (default) or 'pr30' (30s design-edited FFmpeg+PIL)",
+    )
     scenario_script_path: str = Field(
         ...,
         min_length=1,
@@ -24,6 +72,11 @@ class JobConfig(BaseModel):
     )
     bgm_prompt_override: Optional[str] = Field(default=None)
     output_dir: str = Field(default="./outputs")
+    pr30_copy: Optional[PR30CopyConfig] = Field(default=None)
+    mobile_video_path: Optional[str] = Field(
+        default=None,
+        description="Optional pre-recorded 390x844 mobile video (.mp4 or .webm) for PR30 Segment 4",
+    )
 
 
 class ActionLogEntry(BaseModel):

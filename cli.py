@@ -28,6 +28,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -578,9 +579,11 @@ def _run_local_record(
     app_title: str,
     genre: str,
     aspect_ratio: str,
+    template: str,
     scenario_path: Path,
     bundle_out: Path,
     headed: bool,
+    include_mobile: bool = False,
 ) -> Path:
     """Run Stage 1 locally using native Chromium hardware rendering and package a `.tar.gz` bundle."""
     pipeline_py = Path(__file__).resolve().parent / "pipeline.py"
@@ -596,10 +599,13 @@ def _run_local_record(
         "--title", app_title,
         "--genre", genre,
         "--aspect-ratio", aspect_ratio,
+        "--template", template,
         "--scenario", str(scenario_path),
         "--bundle-out", str(bundle_out),
         "--no-software-rendering",
     ]
+    if include_mobile:
+        cmd.append("--include-mobile")
     if headed:
         cmd.append("--headed")
 
@@ -656,12 +662,13 @@ def cmd_stop(args: argparse.Namespace) -> int:
 def cmd_render(args: argparse.Namespace) -> int:
     using_existing_bundle = bool(args.from_recording)
     scenario_path: Optional[Path] = None
+    existing_bundle_src: Optional[Path] = None
 
     if using_existing_bundle:
-        local_bundle_path = Path(args.from_recording).expanduser().resolve()
-        if not local_bundle_path.is_file():
+        existing_bundle_src = Path(args.from_recording).expanduser().resolve()
+        if not existing_bundle_src.exists():
             raise SystemExit(
-                f"Error: --from-recording expects an existing .tar.gz bundle file: {local_bundle_path}"
+                f"Error: --from-recording path does not exist: {existing_bundle_src}"
             )
     else:
         if not args.scenario:
@@ -670,7 +677,6 @@ def cmd_render(args: argparse.Namespace) -> int:
             raise SystemExit("Error: --url is required unless --from-recording is specified.")
         scenario_path = Path(args.scenario).expanduser().resolve()
         _validate_local_scenario(scenario_path)
-        local_bundle_path = None
 
     colab_bin = _ensure_colab_cli()
     base_cmd = _colab_base_cmd(colab_bin, auth=args.auth, config_path=args.config)
@@ -685,8 +691,20 @@ def cmd_render(args: argparse.Namespace) -> int:
 
     temp_local_dir: Optional[Path] = None
     remote_cleanup_paths: list[str] = []
+    local_bundle_path: Optional[Path] = None
 
     try:
+        if existing_bundle_src is not None:
+            if existing_bundle_src.is_dir():
+                temp_local_dir = Path(tempfile.mkdtemp(prefix=f"autopr_pack_bundle_{job_id}_"))
+                packed = temp_local_dir / f"{job_id}_recording.tar.gz"
+                print(f"[cli] Packing recording bundle directory '{existing_bundle_src}' -> {packed.name}", flush=True)
+                with tarfile.open(packed, "w:gz") as tar:
+                    tar.add(existing_bundle_src, arcname=".")
+                local_bundle_path = packed
+            else:
+                local_bundle_path = existing_bundle_src
+
         # Optional Step 0: Record locally for native hardware-GPU gameplay / localhost sites
         if args.local_record and not using_existing_bundle:
             assert scenario_path is not None
@@ -697,9 +715,11 @@ def cmd_render(args: argparse.Namespace) -> int:
                 app_title=args.app_title,
                 genre=args.genre,
                 aspect_ratio=args.aspect_ratio,
+                template=args.template,
                 scenario_path=scenario_path,
                 bundle_out=temp_local_dir / f"{job_id}_recording.tar.gz",
                 headed=args.headed,
+                include_mobile=(args.template == "pr30" and not args.mobile_video),
             )
 
         _ensure_session(base_cmd, session=args.session, gpu=args.gpu, high_mem=args.high_mem)
@@ -727,6 +747,7 @@ def cmd_render(args: argparse.Namespace) -> int:
             "--title", args.app_title,
             "--genre", args.genre,
             "--aspect-ratio", args.aspect_ratio,
+            "--template", args.template,
             "--output-dir", f"{REMOTE_REPO_DIR}/outputs",
         ]
 
@@ -759,6 +780,51 @@ def cmd_render(args: argparse.Namespace) -> int:
             )
             remote_cleanup_paths.append(remote_scenario)
             pipeline_argv.extend(["--url", args.target_url, "--scenario", remote_scenario])
+
+        # Optional PR30 copy JSON file or inline JSON
+        if args.pr30_copy:
+            copy_cand = Path(args.pr30_copy).expanduser()
+            if copy_cand.is_file():
+                remote_copy = f"{REMOTE_REPO_DIR}/outputs/{job_id}_pr30_copy.json"
+                _run_colab_cmd(
+                    [*base_cmd, "upload", "-s", args.session, str(copy_cand.resolve()), remote_copy],
+                    check=True,
+                    local_timeout_sec=60.0,
+                )
+                remote_cleanup_paths.append(remote_copy)
+                pipeline_argv.extend(["--pr30-copy", remote_copy])
+            else:
+                pipeline_argv.extend(["--pr30-copy", args.pr30_copy])
+
+        # Optional explicit OGP image (URL or local file)
+        if args.ogp_image:
+            ogp_cand = Path(args.ogp_image).expanduser()
+            if ogp_cand.is_file():
+                remote_ogp = f"{REMOTE_REPO_DIR}/outputs/{job_id}_ogp{ogp_cand.suffix or '.png'}"
+                _run_colab_cmd(
+                    [*base_cmd, "upload", "-s", args.session, str(ogp_cand.resolve()), remote_ogp],
+                    check=True,
+                    local_timeout_sec=120.0,
+                )
+                remote_cleanup_paths.append(remote_ogp)
+                pipeline_argv.extend(["--ogp-image", remote_ogp])
+            else:
+                pipeline_argv.extend(["--ogp-image", args.ogp_image])
+
+        # Optional pre-recorded local mobile video (.mp4 or .webm)
+        if args.mobile_video:
+            mob_cand = Path(args.mobile_video).expanduser().resolve()
+            if not mob_cand.is_file():
+                raise SystemExit(f"Error: --mobile-video not found: {mob_cand}")
+            remote_mob = f"{REMOTE_REPO_DIR}/outputs/{job_id}_mobile{mob_cand.suffix or '.mp4'}"
+            print(f"[cli] Uploading local mobile video '{mob_cand.name}' -> {remote_mob}", flush=True)
+            _run_colab_cmd(
+                [*base_cmd, "upload", "-s", args.session, str(mob_cand), remote_mob],
+                check=True,
+                local_timeout_sec=300.0,
+            )
+            remote_cleanup_paths.append(remote_mob)
+            pipeline_argv.extend(["--mobile-video", remote_mob])
 
         if args.gpu_mode:
             pipeline_argv.extend(["--gpu-mode", args.gpu_mode])
@@ -903,7 +969,28 @@ def _build_parser() -> argparse.ArgumentParser:
         "--aspect-ratio",
         choices=["16:9", "9:16"],
         default="16:9",
-        help="Output aspect ratio (default: 16:9)",
+        help="Output aspect ratio (default: 16:9; PR30 always outputs 1920x1080)",
+    )
+    p_render.add_argument(
+        "--template",
+        choices=["remotion", "pr30"],
+        default="remotion",
+        help="Video template: 'remotion' (default classic VLM subtitles) or 'pr30' (30s design-edited PIL+FFmpeg)",
+    )
+    p_render.add_argument(
+        "--pr30-copy",
+        default=None,
+        help="Path to local JSON file (or inline JSON) overriding PR30 plate/badge/chip copy",
+    )
+    p_render.add_argument(
+        "--ogp-image",
+        default=None,
+        help="Optional explicit og:image URL or local image path for PR30 End Card",
+    )
+    p_render.add_argument(
+        "--mobile-video",
+        default=None,
+        help="Optional local 390x844 mobile recording (.mp4 or .webm) uploaded for PR30 Segment 4",
     )
     p_render.add_argument(
         "--scenario",
@@ -915,7 +1002,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_render.add_argument(
         "--local-record",
         action="store_true",
-        help="Record gameplay/site locally with hardware-capable Chromium (supports localhost & smooth WebGL) and send bundle to Colab GPU for VLM/BGM/Remotion",
+        help="Record gameplay/site locally with hardware-capable Chromium (supports localhost & smooth WebGL) and send bundle to Colab GPU",
     )
     p_render.add_argument(
         "--headed",
@@ -925,7 +1012,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_render.add_argument(
         "--from-recording",
         default=None,
-        help="Skip recording and upload an existing local recording .tar.gz bundle directly to Colab GPU",
+        help="Skip recording and upload an existing local recording .tar.gz bundle or bundle directory directly to Colab GPU",
     )
     p_render.add_argument(
         "--gpu-mode",

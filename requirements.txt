@@ -1,0 +1,22 @@
+# Core data contracts & CLI
+pydantic>=2.7.0,<3.0.0
+
+# Browser automation & video/image utilities
+playwright>=1.48.0
+opencv-python-headless>=4.10.0
+Pillow>=10.3.0
+
+# Local GPU VLM (Qwen2.5-VL-7B-Instruct 4-bit) & MusicGen
+# Note: Google Colab pre-installs CUDA-matched torch/torchaudio/torchvision.
+torch>=2.2.0
+transformers>=4.49.0
+accelerate>=0.34.0
+bitsandbytes>=0.43.0
+qwen-vl-utils>=0.0.8
+sentencepiece>=0.2.0
+
+# Audio post-processing (looping, fade-out, -18 LUFS normalization, fallback synth)
+numpy>=1.26.0
+scipy>=1.11.0
+pydub>=0.25.1
+pyloudnorm>=0.1.1

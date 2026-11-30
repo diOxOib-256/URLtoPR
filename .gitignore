@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Node / Remotion
+remotion/node_modules/
+remotion/out/
+remotion/public/assets/*
+!remotion/public/assets/.gitkeep
+remotion/props.json
+
+# Pipeline outputs & temporary workspaces
+outputs/*
+!outputs/.gitkeep
+tmp/
+.tmp/
+
+# User scenarios (keep directory tracked, ignore custom local files if desired)
+# scenarios_user/*
+!scenarios_user/.gitkeep
+
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

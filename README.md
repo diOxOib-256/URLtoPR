@@ -1,0 +1,98 @@
+# Auto-PR Video Generator (Colab GPU Pipeline)
+
+Google Colab GPU（L4 / A100 / T4）上で完結する、外部有料 API ゼロの PR 動画自動生成パイプラインです。  
+公開 URL・アプリ情報・外部 Playwright 操作スクリプトを入力として、ブラウザ録画・キーフレーム抽出・ローカル VLM による日本語 PR 字幕生成・ローカル MusicGen による BGM 合成・Remotion による 1080p H.264 MP4 レンダリングまでを自動実行します。
+
+## 特徴
+- **外部有料 API ゼロ**: `Qwen/Qwen2.5-VL-7B-Instruct`（4-bit 量子化）と `facebook/musicgen-small` をすべてローカル GPU で推論
+- **省 VRAM 設計**: VLM と MusicGen を同時ロードせず、各推論完了時にモデル参照を削除＋`gc.collect()`＋`torch.cuda.empty_cache()` を実行
+- **高い耐障害性**: VLM JSON パース失敗時は操作ログ由来の決定論的字幕へフォールバック、MusicGen OOM 時は CPU リトライ／アンビエントコード合成へフォールバック
+- **16:9 / 9:16 両対応**: ダークモード背景・デバイス枠・`zoom_target` 連動のスムーズなズーム＆パン・`Noto Sans JP` 字幕・`-18 LUFS` 正規化 BGM を Remotion 標準 H.264（`--codec=h264 --crf=18 --gl=angle`）で出力
+
+## ディレクトリ構成
+```text
+.
+├── SPEC.md                          # 実装仕様書
+├── requirements.txt                 # Python 依存パッケージ
+├── pipeline.py                      # メイン CLI オーケストレーター
+├── colab_runner.ipynb               # Google Colab 実行用ノートブック
+├── src/
+│   ├── types.py                     # Pydantic データモデル
+│   ├── recorder.py                  # Playwright 録画 + ScenarioLogger + FFmpeg 変換
+│   ├── analyzer.py                  # 4-bit Qwen2.5-VL 字幕・演出生成
+│   ├── bgm_generator.py             # MusicGen BGM 生成 + -18 LUFS 正規化
+│   └── scenarios/
+│       └── sample_scenario.py       # 外部シナリオのサンプルテンプレート
+├── scenarios_user/                  # ユーザー独自の外部シナリオ配置ディレクトリ
+├── remotion/
+│   ├── package.json
+│   ├── tsconfig.json
+│   └── src/
+│       ├── index.ts
+│       ├── Root.tsx                 # 16:9 / 9:16 Composition 定義
+│       ├── types.ts                 # TypeScript 型定義
+│       └── PRVideoComposition.tsx   # メイン動画レイアウト・ズーム・字幕・BGM
+└── outputs/                         # 生成 MP4 出力先
+```
+
+## Google Colab での実行方法
+1. `colab_runner.ipynb` を Google Colab で開きます。
+2. メニューの **「ランタイム」→「ランタイムのタイプを変更」** から GPU（推奨: **L4** または **A100**）を選択します。
+3. **Cell 1**（環境セットアップ）→ **Cell 2**（Google Drive マウント）→ **Cell 3**（URL・アプリ名・ジャンル・アスペクト比・シナリオパス設定）→ **Cell 4**（実行＆インラインプレビュー）の順に実行します。
+
+## ローカル / CLI での実行方法
+
+### 1. 依存パッケージのインストール
+```bash
+pip install -r requirements.txt
+playwright install chromium
+playwright install-deps chromium
+cd remotion && npm install && cd ..
+```
+
+### 2. CLI 実行例
+```bash
+python pipeline.py \
+  --job-id demo_todomvc_01 \
+  --url https://demo.playwright.dev/todomvc/ \
+  --title "TodoMVC Smart Demo" \
+  --genre tool \
+  --aspect-ratio 16:9 \
+  --scenario src/scenarios/sample_scenario.py \
+  --output-dir ./outputs
+```
+
+JSON 設定ファイル（`JobConfig` 形式）を渡すことも可能です:
+```bash
+python pipeline.py --config job.json
+```
+
+GPU がない環境でのスモークテスト用に、AI 推論をスキップしてフォールバック動作を確認できます:
+```bash
+python pipeline.py \
+  --job-id smoke_test \
+  --url https://demo.playwright.dev/todomvc/ \
+  --title "Smoke Test" \
+  --genre tool \
+  --scenario src/scenarios/sample_scenario.py \
+  --skip-vlm \
+  --skip-musicgen
+```
+
+## 外部 Playwright シナリオの作成ルール
+`scenarios_user/` に任意の `.py` ファイルを作成し、以下の関数シグネチャを定義します（システム側からは動的インポートのみ行い、ファイルは改変しません）。
+
+```python
+from playwright.async_api import Page
+from src.recorder import ScenarioLogger
+
+async def run_scenario(page: Page, logger: ScenarioLogger) -> None:
+    await page.wait_for_timeout(800)
+    await logger.log("navigate", "トップ画面を表示")
+
+    await page.click("#start-btn")
+    await logger.log("click", "ワンクリックで診断スタート", selector="#start-btn")
+
+    await logger.smooth_scroll(y_delta=400, duration_ms=800)
+    await logger.log("highlight", "結果カードを表示！", selector=".result-card")
+```

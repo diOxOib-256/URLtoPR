@@ -13,9 +13,11 @@ Google Colab GPU（L4 / A100 / T4）上で完結する、外部有料 API ゼロ
 ```text
 .
 ├── SPEC.md                          # 実装仕様書
+├── AGENTS.md                        # AI コーディングエージェント向け実行ガイド
 ├── requirements.txt                 # Python 依存パッケージ
 ├── pipeline.py                      # メイン CLI オーケストレーター
-├── colab_runner.ipynb               # Google Colab 実行用ノートブック
+├── cli.py                           # 公式 Google Colab CLI (`colab`) 連携ラッパー（標準ライブラリのみ）
+├── colab_runner.ipynb               # Google Colab ブラウザ実行用ノートブック
 ├── src/
 │   ├── types.py                     # Pydantic データモデル
 │   ├── recorder.py                  # Playwright 録画 + ScenarioLogger + FFmpeg 変換
@@ -35,7 +37,42 @@ Google Colab GPU（L4 / A100 / T4）上で完結する、外部有料 API ゼロ
 └── outputs/                         # 生成 MP4 出力先
 ```
 
-## Google Colab での実行方法
+## 公式 Google Colab CLI での実行方法（AI エージェント連携・手動アップロード不要）
+
+Google 公式の [Google Colab CLI (`google-colab-cli`)](https://github.com/googlecolab/google-colab-cli) と [`cli.py`](./cli.py) を組み合わせることで、ブラウザを開いたりシナリオを手動アップロードしたりすることなく、手元や AI エージェントのターミナルから **1 コマンドで Colab GPU 確保 → シナリオ送信 → 動画生成 → MP4 自動ダウンロード** まで完結できます。
+
+### 1. 公式 Colab CLI をインストール（初回のみ・Linux / macOS）
+```bash
+uv tool install google-colab-cli
+# または
+pip install google-colab-cli
+```
+※ ヘッドレス／エージェント環境で ADC 認証を使う場合は `--auth adc` を指定できます。
+
+### 2. シナリオ修正のたびに 1 コマンドで動画生成＆自動ダウンロード
+```bash
+python3 cli.py render \
+  --url https://demo.playwright.dev/todomvc/ \
+  --title "TodoMVC Smart Demo" \
+  --genre tool \
+  --aspect-ratio 16:9 \
+  --scenario ./my_scenario.py \
+  --out ./outputs/demo.mp4 \
+  --save-props
+```
+
+- **初回**: L4 GPU セッション（`-s autopr`）を自動作成し、FFmpeg / Node.js v20 / Playwright / Remotion を冪等にセットアップします（T4 を使う場合は `--gpu T4`）。
+- **2 回目以降**: 既存の GPU セッションと HuggingFace モデルキャッシュを再利用するため、`my_scenario.py` を書き換えてすぐ再実行できます（`--skip-setup` を付けるとさらに高速）。
+- **事前チェック**: アップロード前にローカルで `my_scenario.py` の構文と `async def run_scenario` 定義を検証します。
+- **タイムアウト対策**: 内部で `colab exec --timeout 0` を使用しているため、モデルダウンロードや Remotion レンダリング中の無出力時間で切断されません。
+
+### 3. 作業終了時に GPU セッションを停止（課金・コンピュートユニット節約）
+```bash
+python3 cli.py stop
+```
+（単発実行で終了後に自動停止したい場合は `render` に `--stop` を付けてください。）
+
+## Google Colab ブラウザ（ノートブック）での実行方法
 1. `colab_runner.ipynb` を Google Colab で開きます。
 2. メニューの **「ランタイム」→「ランタイムのタイプを変更」** から GPU（推奨: **L4** または **A100**）を選択します。
 3. **Cell 1**（環境セットアップ）→ **Cell 2**（Google Drive マウント）→ **Cell 3**（URL・アプリ名・ジャンル・アスペクト比・シナリオパス設定）→ **Cell 4**（実行＆インラインプレビュー）の順に実行します。

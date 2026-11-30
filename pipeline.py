@@ -1,4 +1,11 @@
-"""Main CLI orchestrator connecting Playwright recording, VLM analysis, MusicGen BGM, and Remotion rendering."""
+"""Main CLI orchestrator connecting Playwright recording, VLM analysis, MusicGen BGM, and Remotion rendering.
+
+Supports both full end-to-end execution and split hybrid execution:
+- Local recording (`--record-only --bundle-out ./bundle.tar.gz --no-software-rendering`)
+  for smooth hardware-accelerated gameplay or `localhost` sites.
+- Remote Colab GPU synthesis (`--from-recording ./bundle.tar.gz`) to run VLM + MusicGen +
+  Remotion on a pre-recorded bundle.
+"""
 
 from __future__ import annotations
 
@@ -9,20 +16,20 @@ import logging
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 from typing import Optional
 
-from src.analyzer import analyze_and_generate_subtitles
-from src.bgm_generator import generate_bgm
-from src.recorder import record_scenario_sync
-from src.types import JobConfig, RemotionRenderProps
+from src.types import ActionLogEntry, JobConfig, RemotionRenderProps
 
 logger = logging.getLogger("pipeline")
 
 REPO_ROOT = Path(__file__).resolve().parent
 REMOTION_DIR = REPO_ROOT / "remotion"
 REMOTION_ASSETS_DIR = REMOTION_DIR / "public" / "assets"
+RECORDING_META_FILENAME = "recording_meta.json"
+RECORDING_VIDEO_FILENAME = "raw.mp4"
 
 
 def _configure_logging(verbose: bool = False) -> None:
@@ -45,6 +52,105 @@ def _release_memory() -> None:
         pass
 
 
+def save_recording_bundle(
+    bundle_target: Path,
+    raw_mp4_path: str,
+    duration_sec: float,
+    action_logs: list[ActionLogEntry],
+) -> Path:
+    """Save a portable recording bundle (directory or `.tar.gz`) with video, logs, and screenshots."""
+    bundle_target = Path(bundle_target).expanduser().resolve()
+    is_archive = bundle_target.name.endswith(".tar.gz") or bundle_target.name.endswith(".tgz")
+
+    stage_dir = (
+        Path(tempfile.mkdtemp(prefix="autopr_bundle_stage_"))
+        if is_archive
+        else bundle_target
+    )
+    try:
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        screenshots_dir = stage_dir / "screenshots"
+        screenshots_dir.mkdir(parents=True, exist_ok=True)
+
+        shutil.copy2(raw_mp4_path, stage_dir / RECORDING_VIDEO_FILENAME)
+
+        portable_logs: list[dict[str, object]] = []
+        for idx, entry in enumerate(action_logs, start=1):
+            rel_shot: Optional[str] = None
+            if entry.screenshot_path and Path(entry.screenshot_path).is_file():
+                src_shot = Path(entry.screenshot_path)
+                dst_name = f"step_{idx:03d}_{src_shot.name}"
+                shutil.copy2(src_shot, screenshots_dir / dst_name)
+                rel_shot = f"screenshots/{dst_name}"
+            dumped = entry.model_dump()
+            dumped["screenshot_path"] = rel_shot
+            portable_logs.append(dumped)
+
+        meta_payload = {
+            "duration_sec": round(float(duration_sec), 3),
+            "video_file": RECORDING_VIDEO_FILENAME,
+            "action_logs": portable_logs,
+        }
+        (stage_dir / RECORDING_META_FILENAME).write_text(
+            json.dumps(meta_payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        if is_archive:
+            bundle_target.parent.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(bundle_target, "w:gz") as tar:
+                tar.add(stage_dir, arcname=".")
+            return bundle_target
+
+        return stage_dir
+    finally:
+        if is_archive:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def load_recording_bundle(
+    bundle_source: Path,
+    extract_dir: Path,
+) -> tuple[str, float, list[ActionLogEntry]]:
+    """Load `(raw_mp4_path, duration_sec, action_logs)` from a bundle directory or `.tar.gz`."""
+    source = Path(bundle_source).expanduser().resolve()
+    if not source.exists():
+        raise FileNotFoundError(f"Recording bundle not found: {source}")
+
+    if source.is_file():
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(source, "r:*") as tar:
+            try:
+                tar.extractall(path=extract_dir, filter="data")
+            except TypeError:  # Python < 3.12 compatibility
+                tar.extractall(path=extract_dir)
+        bundle_dir = extract_dir
+    else:
+        bundle_dir = source
+
+    meta_path = bundle_dir / RECORDING_META_FILENAME
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"Missing {RECORDING_META_FILENAME} inside {bundle_dir}")
+
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    duration_sec = float(meta["duration_sec"])
+    video_rel = str(meta.get("video_file", RECORDING_VIDEO_FILENAME))
+    video_path = (bundle_dir / video_rel).resolve()
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Missing recorded video '{video_rel}' inside {bundle_dir}")
+
+    action_logs: list[ActionLogEntry] = []
+    for raw_entry in meta.get("action_logs", []):
+        entry_data = dict(raw_entry)
+        shot_rel = entry_data.get("screenshot_path")
+        if shot_rel:
+            resolved_shot = (bundle_dir / str(shot_rel)).resolve()
+            entry_data["screenshot_path"] = str(resolved_shot) if resolved_shot.is_file() else None
+        action_logs.append(ActionLogEntry.model_validate(entry_data))
+
+    return str(video_path), duration_sec, action_logs
+
+
 def _render_with_remotion(
     props: RemotionRenderProps,
     output_mp4_path: Path,
@@ -55,7 +161,6 @@ def _render_with_remotion(
     video_file = assets_dir / Path(props.video_src).name
     bgm_file = assets_dir / Path(props.bgm_src).name
 
-    # Also support when video_src/bgm_src is a nested relative path inside remotion/public/assets/
     video_candidate = assets_dir / props.video_src.removeprefix("assets/")
     bgm_candidate = assets_dir / props.bgm_src.removeprefix("assets/")
 
@@ -117,29 +222,91 @@ def _render_with_remotion(
     return resolved_output
 
 
+def run_record_only(
+    config: JobConfig,
+    bundle_out: Path,
+    gpu_mode: str = "auto",
+    software_rendering: Optional[bool] = None,
+    headless: bool = True,
+) -> Path:
+    """Run Stage 1 (Playwright recording) only and package a portable recording bundle."""
+    from src.recorder import record_scenario_sync
+
+    workspace_dir = Path(tempfile.mkdtemp(prefix=f"autopr_rec_{config.job_id}_"))
+    try:
+        logger.info("=== Stage 1/1 (Record-Only): Playwright Browser Recording (%s) ===", config.target_url)
+        raw_mp4_path, duration_sec, action_logs = record_scenario_sync(
+            config=config,
+            workspace_dir=workspace_dir,
+            gpu_mode=gpu_mode,  # type: ignore[arg-type]
+            software_rendering=software_rendering,
+            headless=headless,
+        )
+        saved_bundle = save_recording_bundle(
+            bundle_target=bundle_out,
+            raw_mp4_path=raw_mp4_path,
+            duration_sec=duration_sec,
+            action_logs=action_logs,
+        )
+        logger.info(
+            "Saved recording bundle: %s (duration=%.2fs, action_logs=%d)",
+            saved_bundle,
+            duration_sec,
+            len(action_logs),
+        )
+        return saved_bundle
+    finally:
+        shutil.rmtree(workspace_dir, ignore_errors=True)
+
+
 def run_pipeline(
     config: JobConfig,
     use_vlm: bool = True,
     use_musicgen: bool = True,
     keep_temp: bool = False,
+    from_recording: Optional[Path] = None,
+    gpu_mode: str = "auto",
+    software_rendering: Optional[bool] = None,
+    headless: bool = True,
 ) -> Path:
-    """Execute the full Auto-PR Video Generator pipeline for a JobConfig."""
+    """Execute the full Auto-PR Video Generator pipeline (or Stages 2–4 from a recording bundle)."""
+    from src.analyzer import analyze_and_generate_subtitles
+    from src.bgm_generator import generate_bgm
+
     workspace_dir = Path(tempfile.mkdtemp(prefix=f"autopr_work_{config.job_id}_"))
     staged_video_path: Optional[Path] = None
     staged_bgm_path: Optional[Path] = None
 
     try:
-        logger.info("=== Stage 1/4: Playwright Browser Recording (%s) ===", config.target_url)
-        raw_mp4_path, duration_sec, action_logs = record_scenario_sync(
-            config=config,
-            workspace_dir=workspace_dir / "recording",
-        )
-        logger.info(
-            "Stage 1 complete: raw_mp4=%s, duration=%.2fs, action_logs=%d",
-            raw_mp4_path,
-            duration_sec,
-            len(action_logs),
-        )
+        if from_recording is not None:
+            logger.info("=== Stage 1/4: Loading Pre-Recorded Bundle (%s) ===", from_recording)
+            raw_mp4_path, duration_sec, action_logs = load_recording_bundle(
+                bundle_source=from_recording,
+                extract_dir=workspace_dir / "imported_recording",
+            )
+            logger.info(
+                "Loaded recording bundle: raw_mp4=%s, duration=%.2fs, action_logs=%d",
+                raw_mp4_path,
+                duration_sec,
+                len(action_logs),
+            )
+        else:
+            from src.recorder import record_scenario_sync
+
+            logger.info("=== Stage 1/4: Playwright Browser Recording (%s) ===", config.target_url)
+            raw_mp4_path, duration_sec, action_logs = record_scenario_sync(
+                config=config,
+                workspace_dir=workspace_dir / "recording",
+                gpu_mode=gpu_mode,  # type: ignore[arg-type]
+                software_rendering=software_rendering,
+                headless=headless,
+            )
+            logger.info(
+                "Stage 1 complete: raw_mp4=%s, duration=%.2fs, action_logs=%d",
+                raw_mp4_path,
+                duration_sec,
+                len(action_logs),
+            )
 
         logger.info("=== Stage 2/4: VLM Caption & Direction Analysis ===")
         subtitles = analyze_and_generate_subtitles(
@@ -193,7 +360,6 @@ def run_pipeline(
             subtitles=subtitles,
         )
 
-        # Save metadata snapshot alongside final video for reproducibility
         output_dir = Path(config.output_dir).expanduser().resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
         final_mp4_path = output_dir / f"{config.job_id}.mp4"
@@ -268,6 +434,40 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Directory for rendered final MP4",
     )
     parser.add_argument(
+        "--record-only",
+        action="store_true",
+        help="Run Stage 1 (Playwright recording) only and output a portable recording bundle",
+    )
+    parser.add_argument(
+        "--bundle-out",
+        type=str,
+        default=None,
+        help="Output directory or .tar.gz path for --record-only (default: ./outputs/<job_id>_recording.tar.gz)",
+    )
+    parser.add_argument(
+        "--from-recording",
+        type=str,
+        default=None,
+        help="Skip Stage 1 and render Stages 2–4 from an existing recording bundle directory or .tar.gz",
+    )
+    parser.add_argument(
+        "--gpu-mode",
+        type=str,
+        choices=["auto", "egl", "vulkan", "hardware", "swiftshader"],
+        default="auto",
+        help="Chromium WebGL GPU rendering mode (default: auto = probe NVIDIA EGL/Vulkan then fallback to SwiftShader)",
+    )
+    parser.add_argument(
+        "--no-software-rendering",
+        action="store_true",
+        help="Shorthand to prefer hardware rendering without SwiftShader",
+    )
+    parser.add_argument(
+        "--headed",
+        action="store_true",
+        help="Launch Chromium in headed mode for real desktop GPU compositing during local recording",
+    )
+    parser.add_argument(
         "--skip-vlm",
         action="store_true",
         help="Skip Qwen2.5-VL inference and use deterministic fallback subtitles",
@@ -291,15 +491,14 @@ def _build_job_config(args: argparse.Namespace) -> JobConfig:
         raw = json.loads(Path(args.config).expanduser().read_text(encoding="utf-8"))
         return JobConfig.model_validate(raw)
 
-    missing = [
-        name
-        for name, val in (
-            ("--job-id", args.job_id),
-            ("--url", args.target_url),
-            ("--title", args.app_title),
-        )
-        if not val
+    required_fields: list[tuple[str, Optional[str]]] = [
+        ("--job-id", args.job_id),
+        ("--title", args.app_title),
     ]
+    if not args.from_recording:
+        required_fields.append(("--url", args.target_url))
+
+    missing = [name for name, val in required_fields if not val]
     if missing:
         raise SystemExit(
             f"Missing required arguments: {', '.join(missing)} (or pass --config job.json)"
@@ -307,11 +506,13 @@ def _build_job_config(args: argparse.Namespace) -> JobConfig:
 
     return JobConfig(
         job_id=args.job_id,
-        target_url=args.target_url,
+        target_url=args.target_url or "https://pre-recorded.local",
         app_title=args.app_title,
         genre=args.genre,
         aspect_ratio=args.aspect_ratio,
-        scenario_script_path=args.scenario_script_path,
+        scenario_script_path=(
+            "<pre-recorded>" if args.from_recording else args.scenario_script_path
+        ),
         bgm_prompt_override=args.bgm_prompt_override or None,
         output_dir=args.output_dir,
     )
@@ -321,13 +522,34 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = _parse_args(argv)
     _configure_logging(verbose=args.verbose)
     config = _build_job_config(args)
+    software_override = False if args.no_software_rendering else None
 
     try:
+        if args.record_only:
+            bundle_out = (
+                Path(args.bundle_out)
+                if args.bundle_out
+                else Path(config.output_dir) / f"{config.job_id}_recording.tar.gz"
+            )
+            saved = run_record_only(
+                config=config,
+                bundle_out=bundle_out,
+                gpu_mode=args.gpu_mode,
+                software_rendering=software_override,
+                headless=not args.headed,
+            )
+            print(f"\nRecording bundle saved to: {saved}")
+            return 0
+
         output_path = run_pipeline(
             config=config,
             use_vlm=not args.skip_vlm,
             use_musicgen=not args.skip_musicgen,
             keep_temp=args.keep_temp,
+            from_recording=Path(args.from_recording) if args.from_recording else None,
+            gpu_mode=args.gpu_mode,
+            software_rendering=software_override,
+            headless=not args.headed,
         )
         print(f"\nRendered PR video saved to: {output_path}")
         return 0

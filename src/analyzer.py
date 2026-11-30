@@ -1,7 +1,17 @@
-"""Module 2: Keyframe selector and local Qwen2.5-VL-7B-Instruct caption generator."""
+"""Module 2: Keyframe selector and local Qwen2.5-VL-7B-Instruct caption generator.
+
+Timing design:
+    VLMs are strong at writing punchy Japanese copy for each keyframe, but unreliable at
+    estimating exact wall-clock timestamps across a recording. Therefore, this module
+    deterministically constructs canonical `TimelineSlot` intervals anchored to measured
+    `ActionLogEntry.timestamp_sec` values, pairs each slot 1-to-1 with its screenshot via
+    explicit `slot_id`, and locks final `SubtitleSegment.start_sec` / `end_sec` to the
+    measured timeline so captions never drift ahead of the video.
+"""
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import json
 import logging
@@ -20,6 +30,20 @@ VLM_MODEL_ID = "Qwen/Qwen2.5-VL-7B-Instruct"
 MAX_KEYFRAMES = 8
 MAX_CAPTION_LEN = 45
 RECOMMENDED_CAPTION_LEN = 25
+MIN_SLOT_DURATION_SEC = 0.5
+
+
+@dataclasses.dataclass(frozen=True)
+class TimelineSlot:
+    """Measured, non-overlapping subtitle slot anchored to an ActionLogEntry timestamp."""
+
+    slot_id: int
+    start_sec: float
+    end_sec: float
+    action_type: str
+    description: str
+    screenshot_path: Optional[str] = None
+    focus_box: Optional[dict[str, float]] = None
 
 
 def _clear_cuda_memory() -> None:
@@ -34,43 +58,6 @@ def _clear_cuda_memory() -> None:
                 torch.cuda.ipc_collect()
     except Exception:
         pass
-
-
-def select_keyframes(
-    action_logs: list[ActionLogEntry],
-    raw_mp4_path: Optional[str] = None,
-    duration_sec: float = 0.0,
-    max_keyframes: int = MAX_KEYFRAMES,
-) -> list[tuple[float, str]]:
-    """Select up to `max_keyframes` (timestamp_sec, image_path) pairs.
-
-    Prefers screenshots captured at logged actions, keeping both the first and final frames.
-    Falls back to evenly spaced frames extracted from `raw_mp4_path` if screenshots are missing.
-    """
-    valid_logged: list[tuple[float, str]] = [
-        (entry.timestamp_sec, entry.screenshot_path)
-        for entry in action_logs
-        if entry.screenshot_path and Path(entry.screenshot_path).is_file()
-    ]
-
-    if valid_logged:
-        if len(valid_logged) <= max_keyframes:
-            return valid_logged
-
-        # Evenly sample indices while preserving index 0 and the final reveal frame
-        last_idx = len(valid_logged) - 1
-        indices = sorted(
-            {
-                round(i * last_idx / (max_keyframes - 1))
-                for i in range(max_keyframes)
-            }
-        )
-        return [valid_logged[i] for i in indices]
-
-    if raw_mp4_path and Path(raw_mp4_path).is_file():
-        return _extract_keyframes_from_video(raw_mp4_path, duration_sec, max_keyframes)
-
-    return []
 
 
 def _extract_keyframes_from_video(
@@ -108,8 +95,10 @@ def _extract_keyframes_from_video(
             ok, frame = cap.read()
             if not ok:
                 continue
-            ts = round(frame_idx / fps, 3) if fps > 0 else round(
-                (duration_sec * idx) / max(1, count - 1), 3
+            ts = (
+                round(frame_idx / fps, 3)
+                if fps > 0
+                else round((duration_sec * idx) / max(1, count - 1), 3)
             )
             out_path = out_dir / f"keyframe_{idx:02d}.png"
             cv2.imwrite(str(out_path), frame)
@@ -118,6 +107,180 @@ def _extract_keyframes_from_video(
         cap.release()
 
     return extracted
+
+
+def select_keyframes(
+    action_logs: list[ActionLogEntry],
+    raw_mp4_path: Optional[str] = None,
+    duration_sec: float = 0.0,
+    max_keyframes: int = MAX_KEYFRAMES,
+) -> list[tuple[float, str]]:
+    """Select up to `max_keyframes` (timestamp_sec, image_path) pairs.
+
+    Prefers screenshots captured at logged actions, keeping both the first and final frames.
+    Falls back to evenly spaced frames extracted from `raw_mp4_path` if screenshots are missing.
+    """
+    valid_logged: list[tuple[float, str]] = [
+        (entry.timestamp_sec, entry.screenshot_path)
+        for entry in sorted(action_logs, key=lambda e: e.timestamp_sec)
+        if entry.screenshot_path and Path(entry.screenshot_path).is_file()
+    ]
+
+    if valid_logged:
+        if len(valid_logged) <= max_keyframes:
+            return valid_logged
+
+        last_idx = len(valid_logged) - 1
+        indices = sorted(
+            {round(i * last_idx / (max_keyframes - 1)) for i in range(max_keyframes)}
+        )
+        return [valid_logged[i] for i in indices]
+
+    if raw_mp4_path and Path(raw_mp4_path).is_file():
+        return _extract_keyframes_from_video(raw_mp4_path, duration_sec, max_keyframes)
+
+    return []
+
+
+def build_timeline_slots(
+    action_logs: list[ActionLogEntry],
+    duration_sec: float,
+    raw_mp4_path: Optional[str] = None,
+    max_slots: int = MAX_KEYFRAMES,
+) -> list[TimelineSlot]:
+    """Construct canonical, measured timeline slots directly from `action_logs`.
+
+    - Preserves exact `ActionLogEntry.timestamp_sec` for every slot's `start_sec`.
+    - Deduplicates micro-gaps (< 0.5s) by keeping the more informative/later entry
+      without shifting unrelated downstream timestamps.
+    - Caps total slots to `max_slots` while always keeping the opening and final frames.
+    """
+    safe_duration = max(1.0, float(duration_sec))
+    ordered = sorted(action_logs, key=lambda e: e.timestamp_sec)
+
+    # Filter out micro-gaps so no subtitle flashes unreadably for < MIN_SLOT_DURATION_SEC
+    deduped: list[ActionLogEntry] = []
+    for entry in ordered:
+        clamped_ts = max(0.0, min(safe_duration - 0.35, entry.timestamp_sec))
+        normalized_entry = entry.model_copy(update={"timestamp_sec": round(clamped_ts, 3)})
+        if not deduped:
+            deduped.append(normalized_entry)
+            continue
+
+        prev = deduped[-1]
+        if normalized_entry.timestamp_sec - prev.timestamp_sec < MIN_SLOT_DURATION_SEC:
+            # Prefer highlight or entry with focus_box/screenshot when two logs fire together
+            prev_score = int(prev.action_type == "highlight") * 2 + int(prev.focus_box is not None)
+            curr_score = int(normalized_entry.action_type == "highlight") * 2 + int(
+                normalized_entry.focus_box is not None
+            )
+            if curr_score >= prev_score:
+                deduped[-1] = normalized_entry
+            continue
+        deduped.append(normalized_entry)
+
+    # Downsample evenly if there are more logs than VLM keyframe budget, preserving first & last
+    if len(deduped) > max_slots:
+        last_idx = len(deduped) - 1
+        indices = sorted(
+            {round(i * last_idx / (max_slots - 1)) for i in range(max_slots)}
+        )
+        deduped = [deduped[i] for i in indices]
+
+    if not deduped:
+        # Sparse fallback: derive evenly spaced slots from extracted video frames (if available)
+        extracted = (
+            _extract_keyframes_from_video(raw_mp4_path, safe_duration, min(4, max_slots))
+            if raw_mp4_path and Path(raw_mp4_path).is_file()
+            else []
+        )
+        if extracted:
+            slots: list[TimelineSlot] = []
+            for idx, (ts, img_path) in enumerate(extracted):
+                start = round(max(0.0, min(safe_duration - 0.35, ts)), 3)
+                end = (
+                    round(extracted[idx + 1][0], 3)
+                    if idx + 1 < len(extracted)
+                    else round(safe_duration, 3)
+                )
+                if end <= start:
+                    continue
+                slots.append(
+                    TimelineSlot(
+                        slot_id=len(slots),
+                        start_sec=start,
+                        end_sec=end,
+                        action_type="highlight" if idx == len(extracted) - 1 else "navigate",
+                        description=f"シーン {idx + 1}",
+                        screenshot_path=img_path,
+                        focus_box=None,
+                    )
+                )
+            if slots:
+                return slots
+
+        return [
+            TimelineSlot(
+                slot_id=0,
+                start_sec=0.0,
+                end_sec=round(safe_duration, 3),
+                action_type="highlight",
+                description="メイン画面を表示",
+                screenshot_path=None,
+                focus_box=None,
+            )
+        ]
+
+    slots = []
+    for idx, entry in enumerate(deduped):
+        start = round(max(0.0, min(safe_duration - 0.35, entry.timestamp_sec)), 3)
+        if idx + 1 < len(deduped):
+            next_start = round(max(start + 0.35, min(safe_duration, deduped[idx + 1].timestamp_sec)), 3)
+            end = next_start
+        else:
+            end = round(safe_duration, 3)
+
+        if slots and start < slots[-1].end_sec:
+            start = slots[-1].end_sec
+        if end - start < 0.35:
+            continue
+
+        valid_shot = (
+            entry.screenshot_path
+            if entry.screenshot_path and Path(entry.screenshot_path).is_file()
+            else None
+        )
+        slots.append(
+            TimelineSlot(
+                slot_id=len(slots),
+                start_sec=start,
+                end_sec=round(min(safe_duration, end), 3),
+                action_type=entry.action_type,
+                description=entry.description,
+                screenshot_path=valid_shot,
+                focus_box=entry.focus_box,
+            )
+        )
+
+    if not slots:
+        last_entry = deduped[-1]
+        return [
+            TimelineSlot(
+                slot_id=0,
+                start_sec=0.0,
+                end_sec=round(safe_duration, 3),
+                action_type=last_entry.action_type,
+                description=last_entry.description,
+                screenshot_path=(
+                    last_entry.screenshot_path
+                    if last_entry.screenshot_path and Path(last_entry.screenshot_path).is_file()
+                    else None
+                ),
+                focus_box=last_entry.focus_box,
+            )
+        ]
+
+    return slots
 
 
 def _truncate_caption(text: str, max_len: int = MAX_CAPTION_LEN) -> str:
@@ -145,102 +308,112 @@ def _extract_json_array(raw_text: str) -> list[dict[str, Any]]:
     return parsed
 
 
-def _sanitize_segments(
+def _assemble_slot_grounded_segments(
     raw_items: list[dict[str, Any]],
-    duration_sec: float,
-    action_logs: list[ActionLogEntry],
+    slots: list[TimelineSlot],
 ) -> list[SubtitleSegment]:
-    """Validate, clamp, and de-overlap VLM-produced subtitle segments."""
-    if duration_sec <= 0.0:
-        raise ValueError("duration_sec must be positive.")
+    """Bind VLM-generated captions onto exact measured `TimelineSlot` timestamps.
 
-    normalized: list[dict[str, Any]] = []
-    for item in raw_items:
-        if not isinstance(item, dict):
-            continue
-        raw_text = str(item.get("text", "")).strip()
-        if not raw_text:
-            continue
-        try:
-            start = float(item.get("start_sec", 0.0))
-            end = float(item.get("end_sec", 0.0))
-        except (TypeError, ValueError):
-            continue
+    This guarantees VLM timestamp guesses NEVER override measured recording timestamps,
+    and explicit `slot_id` matching prevents off-by-one drift when a VLM omits or reorders
+    an entry.
+    """
+    if not slots:
+        raise ValueError("Cannot assemble subtitles with empty timeline slots.")
 
-        start = max(0.0, min(duration_sec, start))
-        end = max(0.0, min(duration_sec, end))
-        if end <= start:
-            continue
+    valid_items = [
+        item
+        for item in raw_items
+        if isinstance(item, dict) and str(item.get("text", "")).strip()
+    ]
+    if not valid_items:
+        raise ValueError("No valid subtitle items with text found in VLM output.")
 
-        zoom_target = item.get("zoom_target")
-        if not isinstance(zoom_target, dict):
-            zoom_target = None
+    matched_by_slot: dict[int, dict[str, Any]] = {}
+    unmatched_items: list[dict[str, Any]] = []
 
-        normalized.append(
-            {
-                "start_sec": start,
-                "end_sec": end,
-                "text": _truncate_caption(raw_text, MAX_CAPTION_LEN),
-                "emphasis": bool(item.get("emphasis", False)),
-                "zoom_target": zoom_target,
-            }
-        )
+    # Pass 1: exact `slot_id` (or `id` / `index`) binding
+    for item in valid_items:
+        raw_sid = item.get("slot_id")
+        if raw_sid is None:
+            raw_sid = item.get("id")
+        if raw_sid is not None:
+            try:
+                sid = int(raw_sid)
+                if 0 <= sid < len(slots) and sid not in matched_by_slot:
+                    matched_by_slot[sid] = item
+                    continue
+            except (TypeError, ValueError):
+                pass
+        unmatched_items.append(item)
 
-    if not normalized:
-        raise ValueError("No valid subtitle segments could be parsed from VLM output.")
+    # Pass 2: if VLM omitted `slot_id`, match monotonically or by nearest timestamp to unused slots
+    if unmatched_items:
+        unused_slot_ids = [s.slot_id for s in slots if s.slot_id not in matched_by_slot]
+        if len(unmatched_items) == len(unused_slot_ids):
+            for sid, item in zip(unused_slot_ids, unmatched_items):
+                matched_by_slot[sid] = item
+        else:
+            remaining_ids = list(unused_slot_ids)
+            for item in unmatched_items:
+                if not remaining_ids:
+                    break
+                guess_start = item.get("start_sec")
+                if guess_start is not None:
+                    try:
+                        g_ts = float(guess_start)
+                        best_sid = min(
+                            remaining_ids,
+                            key=lambda sid: abs(slots[sid].start_sec - g_ts),
+                        )
+                    except (TypeError, ValueError):
+                        best_sid = remaining_ids[0]
+                else:
+                    best_sid = remaining_ids[0]
+                matched_by_slot[best_sid] = item
+                remaining_ids.remove(best_sid)
 
-    normalized.sort(key=lambda s: (s["start_sec"], s["end_sec"]))
-
-    # Enforce strict non-overlapping intervals and attach nearest focus_box if omitted
     segments: list[SubtitleSegment] = []
-    prev_end = 0.0
-    for item in normalized:
-        start = max(item["start_sec"], prev_end)
-        end = min(duration_sec, item["end_sec"])
-        if end - start < 0.35:
-            continue
+    for slot in slots:
+        vlm_item = matched_by_slot.get(slot.slot_id)
+        if vlm_item is not None:
+            text = _truncate_caption(str(vlm_item["text"]), MAX_CAPTION_LEN)
+            emphasis = bool(vlm_item.get("emphasis", slot.action_type == "highlight"))
+            vlm_zoom = vlm_item.get("zoom_target")
+            zoom_target = slot.focus_box or (vlm_zoom if isinstance(vlm_zoom, dict) else None)
+        else:
+            # Slot not covered by VLM: fall back directly to the measured action description
+            text = _truncate_caption(slot.description, MAX_CAPTION_LEN)
+            emphasis = slot.action_type == "highlight"
+            zoom_target = slot.focus_box
 
-        zoom_target = item["zoom_target"]
-        if zoom_target is None:
-            zoom_target = _find_nearest_focus_box(start, end, action_logs)
-
-        seg = SubtitleSegment(
-            start_sec=round(start, 3),
-            end_sec=round(end, 3),
-            text=item["text"],
-            emphasis=item["emphasis"],
-            zoom_target=zoom_target,
+        segments.append(
+            SubtitleSegment(
+                start_sec=slot.start_sec,
+                end_sec=slot.end_sec,
+                text=text,
+                emphasis=emphasis,
+                zoom_target=zoom_target,
+            )
         )
-        segments.append(seg)
-        prev_end = seg.end_sec
-
-    if not segments:
-        raise ValueError("All parsed subtitle segments were collapsed after de-overlapping.")
 
     # Ensure the final climax/reveal segment has emphasis=True
-    if not any(seg.emphasis for seg in segments):
+    if segments and not any(seg.emphasis for seg in segments):
         segments[-1] = segments[-1].model_copy(update={"emphasis": True})
 
     return segments
 
 
-def _find_nearest_focus_box(
-    start_sec: float,
-    end_sec: float,
+def _sanitize_segments(
+    raw_items: list[dict[str, Any]],
+    duration_sec: float,
     action_logs: list[ActionLogEntry],
-) -> Optional[dict[str, float]]:
-    """Find an action_log focus_box falling within or near [start_sec, end_sec]."""
-    candidates = [
-        entry
-        for entry in action_logs
-        if entry.focus_box is not None
-        and (start_sec - 0.5) <= entry.timestamp_sec <= (end_sec + 0.5)
-    ]
-    if not candidates:
-        return None
-    midpoint = 0.5 * (start_sec + end_sec)
-    best = min(candidates, key=lambda e: abs(e.timestamp_sec - midpoint))
-    return best.focus_box
+) -> list[SubtitleSegment]:
+    """Validate and ground VLM-produced segments against measured `action_logs` timestamps."""
+    if duration_sec <= 0.0:
+        raise ValueError("duration_sec must be positive.")
+    slots = build_timeline_slots(action_logs=action_logs, duration_sec=duration_sec)
+    return _assemble_slot_grounded_segments(raw_items=raw_items, slots=slots)
 
 
 def generate_fallback_subtitles(
@@ -248,9 +421,8 @@ def generate_fallback_subtitles(
     duration_sec: float,
     action_logs: list[ActionLogEntry],
 ) -> list[SubtitleSegment]:
-    """Deterministic fallback subtitle generator derived directly from ActionLogEntry timestamps."""
+    """Deterministic fallback subtitle generator derived directly from measured TimelineSlots."""
     safe_duration = max(1.0, float(duration_sec))
-
     if not action_logs:
         return [
             SubtitleSegment(
@@ -262,62 +434,39 @@ def generate_fallback_subtitles(
             )
         ]
 
-    ordered = sorted(action_logs, key=lambda e: e.timestamp_sec)
-    segments: list[SubtitleSegment] = []
-
-    for idx, entry in enumerate(ordered):
-        start = max(0.0, min(safe_duration - 0.5, entry.timestamp_sec))
-        if idx + 1 < len(ordered):
-            next_start = max(start + 0.6, min(safe_duration, ordered[idx + 1].timestamp_sec))
-            end = next_start
-        else:
-            end = safe_duration
-
-        if segments and start < segments[-1].end_sec:
-            start = segments[-1].end_sec
-        if end - start < 0.4:
-            continue
-
-        is_last = idx == len(ordered) - 1
-        segments.append(
-            SubtitleSegment(
-                start_sec=round(start, 3),
-                end_sec=round(min(safe_duration, end), 3),
-                text=_truncate_caption(entry.description, MAX_CAPTION_LEN),
-                emphasis=is_last or entry.action_type == "highlight",
-                zoom_target=entry.focus_box,
-            )
+    slots = build_timeline_slots(action_logs=action_logs, duration_sec=safe_duration)
+    segments = [
+        SubtitleSegment(
+            start_sec=slot.start_sec,
+            end_sec=slot.end_sec,
+            text=_truncate_caption(slot.description, MAX_CAPTION_LEN),
+            emphasis=(idx == len(slots) - 1) or (slot.action_type == "highlight"),
+            zoom_target=slot.focus_box,
         )
-
-    if not segments:
-        return [
-            SubtitleSegment(
-                start_sec=0.0,
-                end_sec=round(safe_duration, 3),
-                text=_truncate_caption(ordered[-1].description or config.app_title, MAX_CAPTION_LEN),
-                emphasis=True,
-                zoom_target=ordered[-1].focus_box,
-            )
-        ]
-
-    segments[-1] = segments[-1].model_copy(update={"emphasis": True})
+        for idx, slot in enumerate(slots)
+    ]
+    if segments:
+        segments[-1] = segments[-1].model_copy(update={"emphasis": True})
     return segments
 
 
 def _build_vlm_prompt(
     config: JobConfig,
     duration_sec: float,
-    action_logs: list[ActionLogEntry],
+    slots: list[TimelineSlot],
+    slot_image_map: dict[int, int],
     strict_retry_note: bool = False,
 ) -> str:
-    logs_payload = [
+    slots_payload = [
         {
-            "timestamp_sec": entry.timestamp_sec,
-            "action_type": entry.action_type,
-            "description": entry.description,
-            "focus_box": entry.focus_box,
+            "slot_id": slot.slot_id,
+            "image_index": slot_image_map.get(slot.slot_id),
+            "start_sec": slot.start_sec,
+            "end_sec": slot.end_sec,
+            "action_type": slot.action_type,
+            "description": slot.description,
         }
-        for entry in action_logs
+        for slot in slots
     ]
 
     retry_hint = (
@@ -328,26 +477,24 @@ def _build_vlm_prompt(
     )
 
     return f"""あなたはSNS向けショートPR動画のプロの日本語コピーライター兼映像ディレクターです。
-添付されたキーフレーム画像と操作ログをもとに、視聴者の興味を引くテンポの良い日本語字幕とズーム演出指示をJSON配列で生成してください。
+以下の各シーン（`slot_id: 0` 〜 `{len(slots) - 1}`）の操作内容と対応する添付画像（`image_index` 番目）を見て、各スロットごとにテンポの良い日本語PR字幕を生成してください。
 
 ## 対象プロダクト情報
 - アプリ名: {config.app_title}
 - ジャンル: {config.genre}
 - 動画の長さ: {duration_sec:.2f} 秒
 
-## 操作ログ (タイムスタンプ順)
-{json.dumps(logs_payload, ensure_ascii=False, indent=2)}
+## シーンスロット一覧（時刻は実測値でシステム固定済み）
+{json.dumps(slots_payload, ensure_ascii=False, indent=2)}
 
 ## 出力ルール (厳守)
-1. 出力は JSON 配列のみ。各要素は次のキーを持つオブジェクト:
-   - "start_sec": number (0.0 以上 {duration_sec:.2f} 以下)
-   - "end_sec": number (start_sec より大きく {duration_sec:.2f} 以下)
-   - "text": string (自然でキャッチーな日本語PRコピー。可読性のため {RECOMMENDED_CAPTION_LEN} 文字以内を推奨、最大 {MAX_CAPTION_LEN} 文字)
-   - "emphasis": boolean (最後のクライマックス・結果発表フレームは必ず true、それ以外は原則 false)
-   - "zoom_target": null または {{"x": number, "y": number, "width": number, "height": number}} (0.0〜1.0 の正規化座標。操作ログの focus_box を活用)
-2. 各セグメントの時間帯は重複させないこと (前の end_sec <= 次の start_sec)。
-3. 動画全体（0.0秒〜{duration_sec:.2f}秒）をテンポよく3〜6セグメント程度でカバーすること。
-4. 出力形式は JSON 配列のみとし、前置きや解説は絶対に書かないこと。{retry_hint}"""
+1. 必ず全 {len(slots)} 個の `slot_id`（0〜{len(slots) - 1}）すべてに対して 1 つずつオブジェクトを出力すること（省略・統合禁止）。
+2. 各要素は次のキーを持つ JSON オブジェクト:
+   - "slot_id": integer (上のスロット一覧の `slot_id` と完全一致させること)
+   - "text": string (その瞬間の画面と操作内容にぴったり合うキャッチーな日本語PRコピー。可読性のため {RECOMMENDED_CAPTION_LEN} 文字以内を推奨、最大 {MAX_CAPTION_LEN} 文字)
+   - "emphasis": boolean (最後のクライマックス・結果発表スロットは必ず true、それ以外は原則 false)
+3. `start_sec` と `end_sec` はシステム側で実測値に自動固定するため、推測して変更しないこと。
+4. 出力形式は JSON 配列 `[...]` のみとし、前置き・解説・マークダウン記法は一切書かないこと。{retry_hint}"""
 
 
 def analyze_and_generate_subtitles(
@@ -360,8 +507,8 @@ def analyze_and_generate_subtitles(
 ) -> list[SubtitleSegment]:
     """Generate Japanese promotional subtitles using local 4-bit Qwen2.5-VL-7B-Instruct.
 
-    Always unloads the model and clears CUDA cache after inference so MusicGen has full VRAM.
-    Falls back to deterministic action-log subtitles if VLM inference or JSON parsing fails.
+    Always locks segment timing to measured `ActionLogEntry` timestamps via `TimelineSlot`
+    and unloads the VLM + clears CUDA cache after inference so MusicGen has full VRAM.
     """
     if not use_vlm:
         logger.info("VLM disabled; using deterministic fallback subtitles.")
@@ -387,20 +534,24 @@ def analyze_and_generate_subtitles(
         )
         return generate_fallback_subtitles(config, duration_sec, action_logs)
 
-    keyframes = select_keyframes(
+    slots = build_timeline_slots(
         action_logs=action_logs,
-        raw_mp4_path=raw_mp4_path,
         duration_sec=duration_sec,
-        max_keyframes=MAX_KEYFRAMES,
+        raw_mp4_path=raw_mp4_path,
+        max_slots=MAX_KEYFRAMES,
     )
 
     pil_images: list[Image.Image] = []
-    for _, img_path in keyframes:
+    slot_image_map: dict[int, int] = {}
+    for slot in slots:
+        if not slot.screenshot_path:
+            continue
         try:
-            with Image.open(img_path) as img:
+            with Image.open(slot.screenshot_path) as img:
+                slot_image_map[slot.slot_id] = len(pil_images)
                 pil_images.append(img.convert("RGB"))
         except Exception as exc:
-            logger.warning("Skipping unreadable keyframe %s: %s", img_path, exc)
+            logger.warning("Skipping unreadable keyframe %s: %s", slot.screenshot_path, exc)
 
     model: Any = None
     processor: Any = None
@@ -435,7 +586,8 @@ def analyze_and_generate_subtitles(
             prompt_text = _build_vlm_prompt(
                 config=config,
                 duration_sec=duration_sec,
-                action_logs=action_logs,
+                slots=slots,
+                slot_image_map=slot_image_map,
                 strict_retry_note=(attempt > 0),
             )
             content: list[dict[str, Any]] = [
@@ -480,8 +632,8 @@ def analyze_and_generate_subtitles(
             logger.info("VLM attempt %d/%d raw response: %s", attempt + 1, total_attempts, decoded)
             try:
                 raw_items = _extract_json_array(decoded)
-                segments = _sanitize_segments(raw_items, duration_sec, action_logs)
-                logger.info("Generated %d VLM subtitle segments.", len(segments))
+                segments = _assemble_slot_grounded_segments(raw_items=raw_items, slots=slots)
+                logger.info("Generated %d slot-grounded VLM subtitle segments.", len(segments))
                 return segments
             except Exception as parse_exc:
                 last_error = parse_exc

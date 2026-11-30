@@ -1,40 +1,293 @@
-"""Module 1: Playwright Browser Recorder, ScenarioLogger, and FFmpeg MP4 normalizer."""
+"""Module 1: Playwright Browser Recorder, ScenarioLogger, and FFmpeg MP4 normalizer.
+
+GPU acceleration strategy (`gpu_mode="auto"`):
+    On Linux machines with an NVIDIA GPU (such as Google Colab L4 / T4 / A100), this module
+    probes hardware-accelerated Chromium profiles in order (`angle-gl-egl` -> `egl` ->
+    `angle-vulkan`), verifies the active `UNMASKED_RENDERER_WEBGL` string, logs the exact
+    renderer in use, and falls back gracefully to SwiftShader only if hardware GL cannot be
+    initialized on the host container.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import importlib.util
 import inspect
 import json
 import logging
+import os
+import platform
+import shutil
 import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Coroutine, Optional
+from typing import Any, Callable, Coroutine, Literal, Optional
 
-from playwright.async_api import Page, async_playwright
+from playwright.async_api import Browser, Page, Playwright, async_playwright
 
 from src.types import ActionLogEntry, ActionType, AspectRatioType, JobConfig
 
 logger_mod = logging.getLogger(__name__)
+
+GpuMode = Literal["auto", "egl", "vulkan", "hardware", "swiftshader"]
 
 VIEWPORT_BY_ASPECT_RATIO: dict[AspectRatioType, tuple[int, int]] = {
     "16:9": (1920, 1080),
     "9:16": (1080, 1920),
 }
 
-CHROMIUM_ARGS: list[str] = [
+CHROMIUM_BASE_ARGS: list[str] = [
     "--no-sandbox",
     "--disable-dev-shm-usage",
-    "--use-gl=angle",
-    "--use-angle=swiftshader",
     "--enable-webgl",
     "--ignore-gpu-blocklist",
 ]
 
+CHROMIUM_GPU_RASTER_ARGS: list[str] = [
+    "--enable-gpu-rasterization",
+    "--enable-zero-copy",
+]
+
+CHROMIUM_ANGLE_EGL_ARGS: list[str] = [
+    "--use-gl=angle",
+    "--use-angle=gl-egl",
+]
+
+CHROMIUM_RAW_EGL_ARGS: list[str] = [
+    "--use-gl=egl",
+]
+
+CHROMIUM_ANGLE_VULKAN_ARGS: list[str] = [
+    "--use-gl=angle",
+    "--use-angle=vulkan",
+    "--enable-features=Vulkan",
+    "--disable-vulkan-surface",
+]
+
+CHROMIUM_SWIFTSHADER_ARGS: list[str] = [
+    "--use-gl=angle",
+    "--use-angle=swiftshader",
+    "--enable-unsafe-swiftshader",
+]
+
+# Backward-compatible constant representing the safe software fallback profile
+CHROMIUM_ARGS: list[str] = [*CHROMIUM_BASE_ARGS, *CHROMIUM_SWIFTSHADER_ARGS]
+
 SCENARIO_HARD_TIMEOUT_SEC = 120.0
 ScenarioCallable = Callable[[Page, "ScenarioLogger"], Coroutine[Any, Any, None]]
+
+_SOFTWARE_RENDERER_KEYWORDS = ("swiftshader", "llvmpipe", "softpipe", "basic render driver", "disabled")
+
+
+@dataclasses.dataclass(frozen=True)
+class LaunchProfile:
+    """Chromium launch profile for GPU probing."""
+
+    name: str
+    args: list[str]
+    prefer_full_chromium: bool = False
+    expects_hardware_gpu: bool = False
+
+
+def _has_nvidia_gpu() -> bool:
+    """Detect whether an NVIDIA GPU device is exposed on this Linux host."""
+    if platform.system() != "Linux":
+        return False
+    if Path("/dev/nvidia0").exists() or Path("/dev/nvidiactl").exists():
+        return True
+    if shutil.which("nvidia-smi"):
+        try:
+            res = subprocess.run(
+                ["nvidia-smi", "-L"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            return res.returncode == 0 and "GPU " in (res.stdout or "")
+        except Exception:
+            return False
+    return False
+
+
+def _is_software_renderer(renderer: str) -> bool:
+    lower = renderer.lower()
+    return (not lower) or any(kw in lower for kw in _SOFTWARE_RENDERER_KEYWORDS)
+
+
+def _build_launch_profiles(gpu_mode: GpuMode) -> list[LaunchProfile]:
+    """Build ordered Chromium launch profiles to attempt for the requested `gpu_mode`."""
+    angle_egl = LaunchProfile(
+        name="angle-gl-egl",
+        args=[*CHROMIUM_BASE_ARGS, *CHROMIUM_GPU_RASTER_ARGS, *CHROMIUM_ANGLE_EGL_ARGS],
+        prefer_full_chromium=True,
+        expects_hardware_gpu=True,
+    )
+    raw_egl = LaunchProfile(
+        name="egl",
+        args=[*CHROMIUM_BASE_ARGS, *CHROMIUM_GPU_RASTER_ARGS, *CHROMIUM_RAW_EGL_ARGS],
+        prefer_full_chromium=True,
+        expects_hardware_gpu=True,
+    )
+    angle_vulkan = LaunchProfile(
+        name="angle-vulkan",
+        args=[*CHROMIUM_BASE_ARGS, *CHROMIUM_GPU_RASTER_ARGS, *CHROMIUM_ANGLE_VULKAN_ARGS],
+        prefer_full_chromium=True,
+        expects_hardware_gpu=True,
+    )
+    native_hw = LaunchProfile(
+        name="hardware",
+        args=[*CHROMIUM_BASE_ARGS, *CHROMIUM_GPU_RASTER_ARGS],
+        prefer_full_chromium=False,
+        expects_hardware_gpu=True,
+    )
+    swiftshader = LaunchProfile(
+        name="swiftshader",
+        args=[*CHROMIUM_BASE_ARGS, *CHROMIUM_SWIFTSHADER_ARGS],
+        prefer_full_chromium=False,
+        expects_hardware_gpu=False,
+    )
+
+    if gpu_mode == "swiftshader":
+        return [swiftshader]
+    if gpu_mode == "egl":
+        return [angle_egl, raw_egl, swiftshader]
+    if gpu_mode == "vulkan":
+        return [angle_vulkan, swiftshader]
+    if gpu_mode == "hardware":
+        return [native_hw, swiftshader]
+
+    # gpu_mode == "auto"
+    if _has_nvidia_gpu():
+        return [angle_egl, raw_egl, angle_vulkan, swiftshader]
+    if platform.system() != "Linux":
+        return [native_hw, swiftshader]
+    return [swiftshader]
+
+
+async def _probe_webgl_renderer(browser: Browser) -> tuple[bool, str, str]:
+    """Open an isolated blank page and inspect the active WebGL renderer string."""
+    probe_ctx = await browser.new_context()
+    try:
+        probe_page = await probe_ctx.new_page()
+        info = await probe_page.evaluate(
+            """
+            () => {
+                try {
+                    const canvas = document.createElement('canvas');
+                    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+                    if (!gl) {
+                        return { ok: false, renderer: 'no-webgl', vendor: '' };
+                    }
+                    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+                    const renderer = ext
+                        ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)
+                        : gl.getParameter(gl.RENDERER);
+                    const vendor = ext
+                        ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL)
+                        : gl.getParameter(gl.VENDOR);
+                    return {
+                        ok: true,
+                        renderer: String(renderer || ''),
+                        vendor: String(vendor || ''),
+                    };
+                } catch (err) {
+                    return { ok: false, renderer: String(err), vendor: '' };
+                }
+            }
+            """
+        )
+        return bool(info.get("ok")), str(info.get("renderer", "")), str(info.get("vendor", ""))
+    except Exception as exc:
+        return False, f"probe-error: {exc}", ""
+    finally:
+        await probe_ctx.close()
+
+
+async def _launch_browser_with_gpu_probe(
+    p: Playwright,
+    gpu_mode: GpuMode,
+    headless: bool,
+) -> tuple[Browser, str, str]:
+    """Launch Chromium trying hardware GPU profiles first, with safe fallback to SwiftShader.
+
+    Returns:
+        (browser, selected_profile_name, detected_webgl_renderer)
+    """
+    profiles = _build_launch_profiles(gpu_mode)
+    last_working: Optional[tuple[Browser, str, str]] = None
+    last_error: Optional[Exception] = None
+
+    for profile in profiles:
+        launch_variants: list[dict[str, Any]] = []
+        if profile.prefer_full_chromium and headless:
+            # Playwright's default headless=True uses chromium-headless-shell; full chromium
+            # (`channel="chromium"`) uses --headless=new which supports hardware EGL/Vulkan.
+            launch_variants.append({"channel": "chromium", "headless": headless, "args": profile.args})
+        launch_variants.append({"headless": headless, "args": profile.args})
+
+        browser: Optional[Browser] = None
+        for kwargs in launch_variants:
+            try:
+                browser = await p.chromium.launch(**kwargs)
+                break
+            except Exception as exc:
+                last_error = exc
+                logger_mod.debug(
+                    "Chromium launch failed for profile=%s (channel=%s): %s",
+                    profile.name,
+                    kwargs.get("channel"),
+                    exc,
+                )
+
+        if browser is None:
+            continue
+
+        ok, renderer, vendor = await _probe_webgl_renderer(browser)
+        logger_mod.info(
+            "Probed Chromium GPU profile='%s': webgl_ok=%s, renderer='%s', vendor='%s'",
+            profile.name,
+            ok,
+            renderer,
+            vendor,
+        )
+
+        # Accept immediately if hardware GPU is genuinely active or this profile doesn't require HW GPU
+        if ok and (not profile.expects_hardware_gpu or not _is_software_renderer(renderer)):
+            if last_working is not None:
+                await last_working[0].close()
+            if profile.expects_hardware_gpu:
+                logger_mod.info(
+                    "Hardware GPU acceleration ACTIVE (%s): %s",
+                    profile.name,
+                    renderer,
+                )
+            else:
+                logger_mod.info(
+                    "Using software rendering profile (%s): %s",
+                    profile.name,
+                    renderer,
+                )
+            return browser, profile.name, renderer
+
+        # Keep first working fallback in case no later profile hits hardware GPU
+        if ok and last_working is None:
+            last_working = (browser, profile.name, renderer)
+        else:
+            await browser.close()
+
+    if last_working is not None:
+        browser, prof_name, renderer = last_working
+        logger_mod.warning(
+            "Hardware GPU was unavailable in headless Chromium; proceeding with fallback (%s: %s).",
+            prof_name,
+            renderer,
+        )
+        return browser, prof_name, renderer
+
+    raise RuntimeError(f"Failed to launch Chromium with any GPU profile ({gpu_mode}): {last_error}")
 
 
 class ScenarioLogger:
@@ -276,17 +529,36 @@ def transcode_webm_to_mp4(
     return round(probe_video_duration(mp4_path), 3)
 
 
+def _resolve_gpu_mode(gpu_mode: GpuMode, software_rendering: Optional[bool]) -> GpuMode:
+    if software_rendering is True:
+        return "swiftshader"
+    if software_rendering is False and gpu_mode == "auto":
+        return "hardware"
+    return gpu_mode
+
+
 async def record_scenario(
     config: JobConfig,
     workspace_dir: Optional[Path] = None,
     timeout_sec: float = SCENARIO_HARD_TIMEOUT_SEC,
+    gpu_mode: GpuMode = "auto",
+    software_rendering: Optional[bool] = None,
+    headless: bool = True,
 ) -> tuple[str, float, list[ActionLogEntry]]:
     """Run external Playwright scenario, record video, and transcode to MP4.
+
+    Args:
+        gpu_mode: GPU rendering strategy (`"auto"` tries NVIDIA ANGLE-EGL -> EGL -> Vulkan
+            and verifies `UNMASKED_RENDERER_WEBGL` before falling back to SwiftShader).
+        software_rendering: Optional legacy boolean override (`True` forces `"swiftshader"`,
+            `False` requests `"hardware"` when `gpu_mode == "auto"`).
+        headless: Run Chromium headless (set False with `--headed` on local desktop if needed).
 
     Returns:
         (raw_mp4_path, duration_sec, action_logs)
     """
     run_scenario_fn = load_scenario_function(config.scenario_script_path)
+    effective_gpu_mode = _resolve_gpu_mode(gpu_mode, software_rendering)
 
     width, height = VIEWPORT_BY_ASPECT_RATIO[config.aspect_ratio]
     if workspace_dir is None:
@@ -305,62 +577,84 @@ async def record_scenario(
     scenario_error: Optional[BaseException] = None
     scenario_logger: Optional[ScenarioLogger] = None
 
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, args=CHROMIUM_ARGS)
-        context = await browser.new_context(
-            viewport={"width": width, "height": height},
-            record_video_dir=str(video_dir),
-            record_video_size={"width": width, "height": height},
-            locale="ja-JP",
-        )
-        page = await context.new_page()
-        video = page.video
-        recording_started_at = time.monotonic()
+    # Unset DISPLAY in Linux headless mode if set to a broken X server so EGL works cleanly
+    prev_display = os.environ.get("DISPLAY")
+    unset_display_temporarily = headless and platform.system() == "Linux" and bool(prev_display)
+    if unset_display_temporarily:
+        os.environ.pop("DISPLAY", None)
 
-        scenario_logger = ScenarioLogger(
-            page=page,
-            screenshots_dir=screenshots_dir,
-            viewport_width=width,
-            viewport_height=height,
-        )
+    try:
+        async with async_playwright() as p:
+            browser, selected_profile, detected_renderer = await _launch_browser_with_gpu_probe(
+                p=p,
+                gpu_mode=effective_gpu_mode,
+                headless=headless,
+            )
+            context = await browser.new_context(
+                viewport={"width": width, "height": height},
+                record_video_dir=str(video_dir),
+                record_video_size={"width": width, "height": height},
+                locale="ja-JP",
+            )
+            page = await context.new_page()
+            video = page.video
+            recording_started_at = time.monotonic()
 
-        try:
-            logger_mod.info("Navigating to %s (%dx%d)", config.target_url, width, height)
+            scenario_logger = ScenarioLogger(
+                page=page,
+                screenshots_dir=screenshots_dir,
+                viewport_width=width,
+                viewport_height=height,
+            )
+
             try:
-                await page.goto(config.target_url, wait_until="networkidle", timeout=45_000)
-            except Exception as nav_exc:
-                logger_mod.warning(
-                    "networkidle timed out or failed (%s); falling back to load state.",
-                    nav_exc,
+                logger_mod.info(
+                    "Navigating to %s (%dx%d, gpu_profile=%s, renderer='%s', headless=%s)",
+                    config.target_url,
+                    width,
+                    height,
+                    selected_profile,
+                    detected_renderer,
+                    headless,
                 )
-                await page.wait_for_load_state("load", timeout=15_000)
-
-            scenario_logger.reset_timer()
-            trim_offset_sec = max(0.0, time.monotonic() - recording_started_at)
-
-            await asyncio.wait_for(
-                run_scenario_fn(page, scenario_logger),
-                timeout=timeout_sec,
-            )
-            # Keep a short visual hold on the final frame before ending recording
-            await page.wait_for_timeout(500)
-        except asyncio.TimeoutError:
-            logger_mod.error(
-                "Scenario exceeded hard timeout of %.0fs; saving partial recording.",
-                timeout_sec,
-            )
-            scenario_error = TimeoutError(f"Scenario timed out after {timeout_sec}s")
-        except Exception as exc:
-            logger_mod.error("Scenario raised an exception; saving partial recording: %s", exc)
-            scenario_error = exc
-        finally:
-            await context.close()
-            if video is not None:
                 try:
-                    webm_path = Path(await video.path())
-                except Exception as exc:
-                    logger_mod.warning("Could not fetch video.path(): %s", exc)
-            await browser.close()
+                    await page.goto(config.target_url, wait_until="networkidle", timeout=45_000)
+                except Exception as nav_exc:
+                    logger_mod.warning(
+                        "networkidle timed out or failed (%s); falling back to load state.",
+                        nav_exc,
+                    )
+                    await page.wait_for_load_state("load", timeout=15_000)
+
+                scenario_logger.reset_timer()
+                trim_offset_sec = max(0.0, time.monotonic() - recording_started_at)
+
+                await asyncio.wait_for(
+                    run_scenario_fn(page, scenario_logger),
+                    timeout=timeout_sec,
+                )
+                # Keep a short visual hold on the final frame before ending recording
+                await page.wait_for_timeout(500)
+            except asyncio.TimeoutError:
+                logger_mod.error(
+                    "Scenario exceeded hard timeout of %.0fs; saving partial recording.",
+                    timeout_sec,
+                )
+                scenario_error = TimeoutError(f"Scenario timed out after {timeout_sec}s")
+            except Exception as exc:
+                logger_mod.error("Scenario raised an exception; saving partial recording: %s", exc)
+                scenario_error = exc
+            finally:
+                await context.close()
+                if video is not None:
+                    try:
+                        webm_path = Path(await video.path())
+                    except Exception as exc:
+                        logger_mod.warning("Could not fetch video.path(): %s", exc)
+                await browser.close()
+    finally:
+        if unset_display_temporarily and prev_display is not None:
+            os.environ["DISPLAY"] = prev_display
 
     if webm_path is None or not webm_path.is_file():
         candidates = sorted(video_dir.glob("*.webm"))
@@ -407,8 +701,18 @@ def record_scenario_sync(
     config: JobConfig,
     workspace_dir: Optional[Path] = None,
     timeout_sec: float = SCENARIO_HARD_TIMEOUT_SEC,
+    gpu_mode: GpuMode = "auto",
+    software_rendering: Optional[bool] = None,
+    headless: bool = True,
 ) -> tuple[str, float, list[ActionLogEntry]]:
     """Synchronous entrypoint safe to call from CLI scripts."""
     return asyncio.run(
-        record_scenario(config=config, workspace_dir=workspace_dir, timeout_sec=timeout_sec)
+        record_scenario(
+            config=config,
+            workspace_dir=workspace_dir,
+            timeout_sec=timeout_sec,
+            gpu_mode=gpu_mode,
+            software_rendering=software_rendering,
+            headless=headless,
+        )
     )

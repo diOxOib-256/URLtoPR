@@ -34,6 +34,7 @@ This repository lets AI coding agents edit a local Playwright scenario script an
      --out ./outputs/pr_video.mp4 \
      --save-props
    ```
+   - Pass `--local-record` (and optionally `--headed`) for WebGL/Canvas games or `http://localhost:...` apps so Playwright records smoothly on local hardware GPU and only VLM + MusicGen + Remotion run on Colab GPU.
    - Pass `--auth adc` if running in a headless/ADC environment.
    - Pass `--gpu T4` if L4 quota is unavailable on the account.
    - Inspect `./outputs/pr_video_props.json` (generated when `--save-props` is set) to verify subtitle timing, Japanese copy, and `zoom_target` boxes.
@@ -45,5 +46,6 @@ This repository lets AI coding agents edit a local Playwright scenario script an
    ```
 
 ## Important Rules for Agents
-- Never pass untrusted input into raw shell lines on `colab exec`; `cli.py` already runs `pipeline.py` via structured `subprocess.run(argv)` and `--timeout 0` (preventing premature 30s idle timeouts during model downloads / rendering).
+- Never pass untrusted input into raw shell lines on `colab exec`; `cli.py` launches `pipeline.py` detached via structured `subprocess.run(argv)` and streams logs with short bounded `colab exec` polls (preventing WebSocket hangs on long runs).
+- Subtitle timestamps are strictly anchored to measured `ActionLogEntry.timestamp_sec` slots (`slot_id`), so place `await logger.log(...)` at the exact visual beats you want each caption to appear.
 - Keep `scenarios_user/*` untouched when invoking built-in scripts; `cli.py` automatically uploads to a job-scoped remote path and cleans it up after rendering.

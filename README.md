@@ -63,8 +63,10 @@ python3 cli.py render \
 
 - **初回**: L4 GPU セッション（`-s autopr`）を自動作成し、FFmpeg / Node.js v20 / Playwright / Remotion を冪等にセットアップします（T4 を使う場合は `--gpu T4`）。
 - **2 回目以降**: 既存の GPU セッションと HuggingFace モデルキャッシュを再利用するため、`my_scenario.py` を書き換えてすぐ再実行できます（`--skip-setup` を付けるとさらに高速）。
-- **事前チェック**: アップロード前にローカルで `my_scenario.py` の構文と `async def run_scenario` 定義を検証します。
-- **タイムアウト対策**: 内部で `colab exec --timeout 0` を使用しているため、モデルダウンロードや Remotion レンダリング中の無出力時間で切断されません。
+- **GPU 優先録画（`--gpu-mode auto`）**: Colab GPU 環境では `10_nvidia.json`（GLVND EGL）を自動設定し、`angle-gl-egl → egl → angle-vulkan` の順で NVIDIA GPU 描画を試行＋`UNMASKED_RENDERER_WEBGL` を実測ログ出力し、非対応環境のみ SwiftShader へ安全フォールバックします。
+- **ハイブリッド録画（ゲーム・`localhost` 向け）**: `--local-record`（必要なら `--headed` も追加）を付けると、Playwright 録画だけ手元マシンのハードウェア描画で行い、録画バンドルを Colab GPU に送って VLM 字幕・BGM・Remotion 合成のみリモート実行します。
+- **ハング防止**: リモート処理は Colab VM 上でデタッチ起動し、短いタイムアウト付きポーリングで増分ログを取得するため、長時間実行中に `colab exec` の WebSocket が固まる問題を防ぎます。
+- **字幕タイミング同期**: VLM は実測 `ActionLogEntry.timestamp_sec` に 1 対 1 で固定された `slot_id` ごとに文言のみを生成するため、映像と字幕の時刻ズレが発生しません。
 
 ### 3. 作業終了時に GPU セッションを停止（課金・コンピュートユニット節約）
 ```bash
